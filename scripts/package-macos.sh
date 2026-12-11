@@ -98,7 +98,7 @@ cp vendor/scintilla/License.txt "dist/${name}/Scintilla-License.txt"
 codesign --force --deep --sign - "dist/${name}/rstpd.app"
 codesign --verify --deep --strict "dist/${name}/rstpd.app"
 
-dependencies="$(otool -L "${bundle}/Contents/MacOS/rstpd" | tail -n +2 | awk '{print $1}')"
+dependencies="$(otool -L "${bundle}/Contents/MacOS/rstpd" | grep '^[[:space:]]' | awk '{print $1}')"
 if printf '%s\n' "$dependencies" | grep -Ev '^(/System/Library/|/usr/lib/)' >/dev/null 2>&1; then
     printf '%s\n' 'Non-system dynamic libraries are linked:' >&2
     printf '%s\n' "$dependencies" | grep -Ev '^(/System/Library/|/usr/lib/)' >&2

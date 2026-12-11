@@ -84,14 +84,18 @@ impl Drop for DirectoryCleanup {
 
 #[test]
 fn open_with_reuses_the_matching_instance_and_preserves_unsaved_documents() {
-    let directory = std::env::temp_dir().join(format!(
-        "rstpd-instance-test-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    // The editor canonicalizes opened paths, and on macOS the temp directory
+    // (/var/folders/...) is behind the /var -> /private/var symlink.
+    let directory = fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!(
+            "rstpd-instance-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
     fs::create_dir(&directory).unwrap();
     let _cleanup = DirectoryCleanup(directory.clone());
     let state = directory.join("state");

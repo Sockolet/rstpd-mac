@@ -1311,7 +1311,20 @@ mod tests {
             );
             drop(lock);
             assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
-            let second = lock_directory(&directory).unwrap();
+            // flock belongs to the open file description. A child that another test
+            // is spawning in parallel holds a copy of our descriptor until its exec
+            // finishes, so releasing the lock can lag by a few milliseconds.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let second = loop {
+                match lock_directory(&directory) {
+                    Ok(lock) => break lock,
+                    Err(error) if std::time::Instant::now() < deadline => {
+                        assert!(error.contains("Another rstpd session"), "{error}");
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
             assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
             drop(second);
             assert!(path.exists());
