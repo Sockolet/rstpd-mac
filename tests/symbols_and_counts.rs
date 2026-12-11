@@ -1,4 +1,3 @@
-use gtk::prelude::*;
 use rstpd::{
     core::{Search, SearchMode},
     editor::{CharacterCounts, Editor, Palette, sci::*},
@@ -23,16 +22,15 @@ fn representation(editor: &Editor, ch: char) -> String {
 
 #[test]
 fn native_symbols_counts_and_results_preserve_document_state() {
-    gtk::init().expect("Run native GTK tests with a display or xvfb-run");
-    let parent = gtk::Window::new(gtk::WindowType::Toplevel);
-    let panes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    parent.add(&panes);
+    rstpd::editor::init_app().unwrap();
+    let parent = rstpd::editor::HostWindow::new("rstpd", 800, 600).unwrap();
     let left = Editor::new().unwrap();
     let right = Editor::new().unwrap();
     let map = Editor::new().unwrap();
     let results = Editor::new().unwrap();
-    panes.pack_start(left.widget(), true, true, 0);
-    panes.pack_start(right.widget(), true, true, 0);
+    parent.add_editors(&[&left, &right]);
+    parent.show();
+    rstpd::editor::pump_events();
     let document = left.create_document().unwrap();
     for view in [&left, &right, &map] {
         view.attach(&document);
@@ -183,9 +181,9 @@ fn native_symbols_counts_and_results_preserve_document_state() {
     assert_eq!(left.character_counts().unwrap().total, 9);
     left.attach(&document);
     assert_eq!(left.character_counts().unwrap().total, 20_000);
-    unsafe {
-        parent.destroy();
-    }
+    parent.destroy();
+    left.mark_destroyed();
+    right.mark_destroyed();
 }
 
 #[test]

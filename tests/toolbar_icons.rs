@@ -1,45 +1,45 @@
-use gtk::prelude::*;
-use rstpd::toolbar::{self, Button};
+use rstpd::{
+    cocoa, editor,
+    toolbar::{self, Button},
+};
+use std::{cell::Cell, rc::Rc};
 
 #[test]
-fn toolbar_uses_native_symbolic_icons_and_accessible_labels() {
-    gtk::init().expect("Run GUI tests in a desktop session or with xvfb-run");
+fn toolbar_uses_native_sf_symbols_and_accessible_labels() {
+    editor::init_app().unwrap();
+    let window = cocoa::Window::new("toolbar", 640, 480, 320, 240, || {}, |_| false).unwrap();
     let buttons = [
         Button {
             command: 1,
             name: "New",
-            tooltip: "New document (Ctrl+N)",
-            icon: "document-new-symbolic",
+            tooltip: "New document (Cmd+N)",
+            icon: "doc.badge.plus",
         },
         Button {
             command: 2,
             name: "Open",
-            tooltip: "Open file (Ctrl+O)",
-            icon: "document-open-symbolic",
+            tooltip: "Open file (Cmd+O)",
+            icon: "folder",
         },
         Button {
             command: 3,
             name: "Save",
-            tooltip: "Save document (Ctrl+S)",
-            icon: "document-save-symbolic",
+            tooltip: "Save document (Cmd+S)",
+            icon: "square.and.arrow.down",
         },
     ];
-    let called = std::rc::Rc::new(std::cell::Cell::new(0));
+    let called = Rc::new(Cell::new(0));
     let command = called.clone();
-    let toolbar = toolbar::build(&buttons, move |id| command.set(id));
-    assert_eq!(toolbar.n_items(), buttons.len() as i32);
-    let theme = gtk::IconTheme::default().unwrap();
+    let toolbar = toolbar::attach(&window, &buttons, move |id| command.set(id)).unwrap();
+    assert_eq!(toolbar.item_count(), buttons.len());
     for (index, expected) in buttons.iter().enumerate() {
-        let item = toolbar
-            .nth_item(index as i32)
-            .unwrap()
-            .downcast::<gtk::ToolButton>()
-            .unwrap();
-        assert_eq!(item.label().as_deref(), Some(expected.name));
-        assert_eq!(item.tooltip_text().as_deref(), Some(expected.tooltip));
-        assert_eq!(item.icon_name().as_deref(), Some(expected.icon));
-        assert!(theme.has_icon(expected.icon));
-        item.emit_by_name::<()>("clicked", &[]);
+        let (name, tooltip, symbol, command) = toolbar.item_info(index).unwrap();
+        assert_eq!(name, expected.name);
+        assert_eq!(tooltip, expected.tooltip);
+        assert_eq!(symbol, expected.icon);
+        assert_eq!(command, expected.command as u32);
+        assert!(toolbar.item_has_image(index));
+        toolbar.trigger_item(index);
         assert_eq!(called.get(), expected.command);
     }
 }

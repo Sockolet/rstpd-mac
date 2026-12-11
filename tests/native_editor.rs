@@ -1,4 +1,3 @@
-use gtk::prelude::*;
 use rstpd::{
     core::{EditorFont, MAX_DOCUMENT_BYTES},
     editor::{self, Editor, Palette, sci::*},
@@ -6,20 +5,12 @@ use rstpd::{
 };
 use std::{
     cell::RefCell,
-    ffi::{CString, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
 };
 
-unsafe extern "C" {
-    fn rstpd_test_emit_uri_notification(widget: *mut gtk::ffi::GtkWidget, text: *const c_char);
-}
-
 fn emit_uri_drop(editor: &Editor, bytes: &[u8]) {
-    let payload = CString::new(bytes).unwrap();
-    unsafe {
-        rstpd_test_emit_uri_notification(editor.widget().as_ptr(), payload.as_ptr());
-    }
+    editor.emit_test_uri_drop(bytes);
 }
 
 fn style_font(editor: &Editor, style: usize) -> String {
@@ -37,25 +28,23 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
     unsafe {
         assert!(
             Editor::new().is_err(),
-            "Initialize GTK before creating an editor."
+            "Initialize AppKit before creating an editor."
         );
-        gtk::init().expect("GTK3 requires a display; run this test under xvfb-run when headless.");
+        editor::init_app().unwrap();
+        let before = editor::live_editor_count();
         let unparented = Editor::new().unwrap();
-        let weak = unparented.widget().downgrade();
         let owned_clone = unparented.clone();
         drop(unparented);
         owned_clone.set_text("A clone owns its widget.").unwrap();
         assert_eq!(owned_clone.text().unwrap(), "A clone owns its widget.");
         drop(owned_clone);
-        assert!(
-            weak.upgrade().is_none(),
+        assert_eq!(
+            editor::live_editor_count(),
+            before,
             "Unparented widgets must not leak."
         );
 
-        let parent = gtk::Window::new(gtk::WindowType::Toplevel);
-        parent.set_default_size(800, 600);
-        let panes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        parent.add(&panes);
+        let parent = editor::HostWindow::new("rstpd", 800, 600).unwrap();
         let left = Editor::new().unwrap();
         let right = Editor::new().unwrap();
         let left_clone = left.clone();
@@ -63,12 +52,9 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
         let callback_lifetime = Rc::downgrade(&notifications);
         let received = Rc::clone(&notifications);
         left.connect_notify(move |notification| received.borrow_mut().push(notification));
-        panes.pack_start(left.widget(), true, true, 0);
-        panes.pack_start(right.widget(), true, true, 0);
-        parent.show_all();
-        while gtk::events_pending() {
-            gtk::main_iteration_do(false);
-        }
+        parent.add_editors(&[&left, &right]);
+        parent.show();
+        editor::pump_events();
         let document = left.create_document().unwrap();
         left.attach(&document);
         right.attach(&document);
@@ -97,7 +83,7 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
             .iter()
             .find(|notification| notification.code == SCN_URIDROPPED)
             .cloned()
-            .expect("GTK file drops must produce a Scintilla URI notification.");
+            .expect("AppKit file drops must produce a Scintilla URI notification.");
         assert_eq!(uri_notification.text.as_deref(), Some(dropped_uris));
         assert!(
             notifications
@@ -153,9 +139,7 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
                 && notification.position == 4
                 && notification.modification & 1 != 0
         }));
-        while gtk::events_pending() {
-            gtk::main_iteration_do(false);
-        }
+        editor::pump_events();
         assert!(notifications.borrow().iter().any(|notification| {
             notification.code == SCN_UPDATEUI && notification.updated & 1 != 0
         }));
@@ -188,14 +172,14 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
             );
         }
         let rust = &catalog[languages::detect(std::path::Path::new("main.rs"), &catalog)];
-        let selected_font = EditorFont::new("Sans", 1250).unwrap();
+        let selected_font = EditorFont::new("Helvetica", 1250).unwrap();
         left.language_with_font(rust, Palette::new(true), &selected_font)
             .unwrap();
         for style in [0, 1, 32, 33, 38] {
-            assert_eq!(style_font(&left, style), "Sans");
+            assert_eq!(style_font(&left, style), "Helvetica");
             assert_eq!(left.send(SCI_STYLEGETSIZEFRACTIONAL, style, 0), 1250);
         }
-        let large = EditorFont::new("Monospace", 3200).unwrap();
+        let large = EditorFont::new("Menlo", 3200).unwrap();
         left.set_text("line numbers\n").unwrap();
         left.theme_with_font(rust, Palette::new(false), &large);
         let two_digits = left.send_raw(SCI_TEXTWIDTH, 33, c"99".as_ptr() as isize);
@@ -241,7 +225,7 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
         assert!(left.send(SCI_GETMARGINWIDTHN, 0, 0) < 52);
         assert_eq!(left.send(SCI_GETMARGINWIDTHN, 2, 0), 16);
         left.theme_with_font(rust, Palette::new(true), &selected_font);
-        assert_eq!(style_font(&left, 32), "Sans");
+        assert_eq!(style_font(&left, 32), "Helvetica");
         assert_eq!(left.send(SCI_STYLEGETSIZEFRACTIONAL, 32, 0), 1250);
         left.language(rust, Palette::new(true)).unwrap();
         assert_eq!(style_font(&left, 32), EditorFont::default().family());
@@ -289,7 +273,7 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
         assert_eq!(left.send(SCI_GETSTYLEAT, text.find("say").unwrap(), 0), 4);
         assert_ne!(left.send(SCI_GETFOLDLEVEL, 0, 0) & 0x2000, 0);
         left.theme_with_font(&custom_catalog[custom], Palette::new(false), &selected_font);
-        assert_eq!(style_font(&left, 4), "Sans");
+        assert_eq!(style_font(&left, 4), "Helvetica");
         assert_eq!(left.send(SCI_STYLEGETSIZEFRACTIONAL, 4, 0), 1250);
         assert_ne!(
             left.send(SCI_STYLEGETBOLD, 4, 0),
@@ -297,15 +281,15 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
             "Syntax font attributes must survive"
         );
         let mut custom_fonts = definition.clone();
-        custom_fonts.styles[0].font = Some("Serif".into());
+        custom_fonts.styles[0].font = Some("Times".into());
         custom_fonts.styles[0].font_size = Some(15);
-        custom_fonts.styles[4].font = Some("Monospace".into());
+        custom_fonts.styles[4].font = Some("Menlo".into());
         custom_fonts.styles[4].font_size = Some(18);
         let custom = languages::add_custom(&mut custom_catalog, custom_fonts).unwrap();
         left.theme_with_font(&custom_catalog[custom], Palette::new(true), &selected_font);
-        assert_eq!(style_font(&left, 32), "Serif");
+        assert_eq!(style_font(&left, 32), "Times");
         assert_eq!(left.send(SCI_STYLEGETSIZEFRACTIONAL, 32, 0), 1500);
-        assert_eq!(style_font(&left, 4), "Monospace");
+        assert_eq!(style_font(&left, 4), "Menlo");
         assert_eq!(left.send(SCI_STYLEGETSIZEFRACTIONAL, 4, 0), 1800);
         assert_ne!(left.send(SCI_STYLEGETBOLD, 4, 0), 0);
         left.indicator(20, 0..5).unwrap();
@@ -348,6 +332,8 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
         assert_eq!(left.send(SCI_GETENDSTYLED, 0, 0) as usize, left.length());
         assert_eq!(left.send(SCI_GETSTYLEAT, text.find("say").unwrap(), 0), 0);
         parent.destroy();
+        left.mark_destroyed();
+        right.mark_destroyed();
         assert!(catch_unwind(AssertUnwindSafe(|| left.length())).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| left_clone.length())).is_err());
         drop(left_clone);

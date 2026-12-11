@@ -212,14 +212,11 @@ fn sources(build: &mut cc::Build, directory: &str) {
 }
 
 fn main() {
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
-        panic!("This rstpd port requires Linux and GTK3.");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        panic!("This rstpd port requires macOS and AppKit/Cocoa.");
     }
-    let gtk = pkg_config::Config::new()
-        .cargo_metadata(false)
-        .atleast_version("3.22")
-        .probe("gtk+-3.0")
-        .expect("GTK3 development files are required (pkg-config gtk+-3.0).");
+    let deployment_target = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "12.0".into());
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     language_data();
     let header = fs::read_to_string("vendor/scintilla/include/Scintilla.h")
         .expect("Run ./scripts/bootstrap.sh to unpack the pinned editor sources.");
@@ -284,39 +281,90 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/scintilla/include/Scintilla.iface");
     println!("cargo:rerun-if-changed=vendor/scintilla/include");
     println!("cargo:rerun-if-changed=vendor/lexilla/include");
-    println!("cargo:rerun-if-changed=src/native_bridge.cxx");
+    for path in [
+        "src/native_bridge.mm",
+        "src/cocoa_bridge.h",
+        "src/cocoa_bridge.mm",
+        "src/cocoa_compat.h",
+        "vendor/scintilla/cocoa",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
 
-    let mut sci = cc::Build::new();
-    sci.cpp(true)
+    let deployment = format!("-mmacosx-version-min={deployment_target}");
+
+    let mut sci_core = cc::Build::new();
+    sci_core
+        .cpp(true)
         .std("c++17")
         .pic(true)
         .warnings(false)
-        .define("GTK", None)
+        .flag(&deployment)
         .define("NDEBUG", None)
         .define("NO_CXX11_REGEX", None)
-        .file("src/native_bridge.cxx")
-        .includes(&gtk.include_paths)
         .include("vendor/scintilla/include")
         .include("vendor/scintilla/src");
-    for (name, value) in &gtk.defines {
-        sci.define(name, value.as_deref());
-    }
-    sources(&mut sci, "vendor/scintilla/src");
-    sources(&mut sci, "vendor/scintilla/gtk");
-    sci.compile("scintilla");
+    sources(&mut sci_core, "vendor/scintilla/src");
+    sci_core.compile("scintilla_core");
 
-    cc::Build::new()
+    let mut sci_cocoa = cc::Build::new();
+    sci_cocoa
+        .cpp(true)
+        .std("c++17")
         .pic(true)
         .warnings(false)
-        .includes(&gtk.include_paths)
-        .file("vendor/scintilla/gtk/scintilla-marshal.c")
-        .compile("scintilla_marshal");
+        .flag("-x")
+        .flag("objective-c++")
+        .flag("-fobjc-arc")
+        .flag(&deployment)
+        .flag("-include")
+        .flag("memory")
+        .flag("-include")
+        .flag("algorithm")
+        .flag("-include")
+        .flag("src/cocoa_compat.h")
+        .define("NDEBUG", None)
+        .define("NO_CXX11_REGEX", None)
+        .define("SCROLL_WHEEL_MAGNIFICATION", None)
+        .include("vendor/scintilla/include")
+        .include("vendor/scintilla/src")
+        .include("vendor/scintilla/cocoa")
+        .file("vendor/scintilla/cocoa/InfoBar.mm")
+        .file("vendor/scintilla/cocoa/PlatCocoa.mm")
+        .file("vendor/scintilla/cocoa/ScintillaCocoa.mm")
+        .file("vendor/scintilla/cocoa/ScintillaView.mm");
+    sci_cocoa.compile("scintilla_cocoa");
+
+    let mut bridge = cc::Build::new();
+    bridge
+        .cpp(true)
+        .std("c++17")
+        .pic(true)
+        .warnings(false)
+        .flag("-x")
+        .flag("objective-c++")
+        .flag("-fobjc-arc")
+        .flag(&deployment)
+        .flag("-include")
+        .flag("memory")
+        .flag("-include")
+        .flag("algorithm")
+        .define("NDEBUG", None)
+        .define("NO_CXX11_REGEX", None)
+        .include("src")
+        .include("vendor/scintilla/include")
+        .include("vendor/scintilla/src")
+        .include("vendor/scintilla/cocoa")
+        .file("src/native_bridge.mm")
+        .file("src/cocoa_bridge.mm");
+    bridge.compile("rstpd_cocoa_bridge");
 
     let mut lex = cc::Build::new();
     lex.cpp(true)
         .std("c++17")
         .pic(true)
         .warnings(false)
+        .flag(&deployment)
         .define("LEXILLA_NO_EXPORT", None)
         .define("NDEBUG", None)
         .include("vendor/scintilla/include")
@@ -327,9 +375,13 @@ fn main() {
     sources(&mut lex, "vendor/lexilla/lexers");
     lex.compile("lexilla");
 
-    pkg_config::Config::new()
-        .atleast_version("3.22")
-        .probe("gtk+-3.0")
-        .expect("link GTK3");
-    pkg_config::probe_library("gmodule-no-export-2.0").expect("link GLib modules");
+    for framework in [
+        "Cocoa",
+        "QuartzCore",
+        "CoreText",
+        "CoreGraphics",
+        "UniformTypeIdentifiers",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
 }

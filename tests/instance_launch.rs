@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(target_os = "macos")]
 
 use rstpd::{
     core::{Encoding, Eol},
@@ -157,13 +157,14 @@ fn open_with_reuses_the_matching_instance_and_preserves_unsaved_documents() {
     drop(other);
     drop(app);
 
-    let state_root = directory.join("xdg-state");
-    let default_state = state_root.join("rstpd-gtk");
+    let home = directory.join("home");
+    fs::create_dir(&home).unwrap();
+    let default_state = home.join("Library/Application Support/rstpd");
     let default_command = |paths: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rstpd"));
         command
             .current_dir(&directory)
-            .env("XDG_STATE_HOME", &state_root)
+            .env("HOME", &home)
             .args(paths);
         command
     };

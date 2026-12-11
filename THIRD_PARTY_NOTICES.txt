@@ -5,6 +5,10 @@ rstpd application code is licensed under the MIT License (see LICENSE).
 
 Statically linked editor components:
   Scintilla 5.6.6 - source: www.scintilla.org/scintilla566.zip
+  Scintilla Cocoa (ScintillaView/ScintillaCocoa Objective-C++ sources and
+    resources) is part of the same archive and is used under the Scintilla
+    license. The Cocoa sources are dual-licensed LGPL v2.1 / Scintilla
+    license; rstpd uses the Scintilla license.
   Lexilla 5.5.3 - source: www.scintilla.org/lexilla553.zip
 
 Build-time keyword/style data:
@@ -54,18 +58,26 @@ OR PERFORMANCE OF THIS SOFTWARE.
 Rust dependencies
 -----------------
 The exact versions and registry checksums are recorded in Cargo.lock.
-The GTK3 Rust bindings are distributed under the MIT license. Retain the
-applicable dependency licenses when redistributing binaries; the Linux build
-script builds locally and does not create a redistribution bundle.
+Retain the applicable dependency licenses when redistributing binaries; the
+macOS packaging script bundles this notice with the `.app` archive.
 
-GTK3 and related GLib, Pango, Cairo and system libraries are dynamically linked,
-not bundled by this repository. Their licenses and notices are supplied by
-the Linux distribution's packages. GTK3 and GLib use the GNU LGPL.
+Apple system frameworks
+-----------------------
+The macOS build links only Apple system frameworks supplied by the operating
+system: Cocoa (AppKit/Foundation), QuartzCore, CoreText, CoreGraphics and
+UniformTypeIdentifiers. These frameworks are not bundled by this repository.
+No GTK, GLib, Pango, Cairo or Homebrew runtime libraries are linked or bundled.
+
+SF Symbols
+----------
+Toolbar images are resolved at runtime from the SF Symbols named in
+`src/ui.rs` using `NSImage imageWithSystemSymbolName:accessibilityDescription:`.
+No SF Symbols artwork files are embedded or redistributed.
 
 Toolbar icons
 -------------
-The Linux toolbar uses the system GTK symbolic icon theme. No Lucide artwork
-is embedded in the Linux executable.
+The Linux/Win32 upstream toolbar artwork is retained in `assets/icons` for
+source provenance only and is not used by the macOS build.
 
 The upstream Windows toolbar's eight native-vector icons were adaptations of Lucide artwork,
 pinned to revision 951813ce76a859d4d8b145366972cbb237147a4e.

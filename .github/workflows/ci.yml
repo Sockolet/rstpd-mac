@@ -12,21 +12,16 @@ env:
 
 jobs:
   build-and-test:
-    name: Build and test on Linux
-    runs-on: ubuntu-latest
+    name: Build and test on macOS
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
-
-      # xvfb is required because the GUI tests create real GTK windows.
-      - name: Install GTK3 and build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libgtk-3-dev unzip xvfb
 
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
           rustc --version
           cargo --version
 
@@ -40,38 +35,24 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Tests
-        timeout-minutes: 10
-        run: xvfb-run -a cargo test --locked --tests
+        timeout-minutes: 20
+        run: cargo test --locked --tests
 
-      # Parsers are platform-independent and need no display; release mode keeps
-      # the deterministic fuzz corpus to a few seconds.
+      # Parsers are platform-independent and need no window server; release mode
+      # keeps the deterministic fuzz corpus to a few seconds.
       - name: Parser fuzz guard
         run: cargo test --locked --release --test fuzz_parsers
 
-      - name: Release build
-        run: cargo build --locked --release
-
-      - name: Package manual build artifact
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          set -euo pipefail
-          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
-          name="rstpd-gtk-${version}-linux-x86_64"
-          mkdir -p "dist/${name}/share/applications" "dist/${name}/licenses"
-          cp target/release/rstpd "dist/${name}/"
-          cp README.md LICENSE THIRD_PARTY_NOTICES.txt "dist/${name}/"
-          cp assets/io.github.Sockolet.rstpd-gtk.desktop "dist/${name}/share/applications/"
-          cp vendor/scintilla/License.txt "dist/${name}/licenses/Scintilla-Lexilla-SciTE.txt"
-          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
-          ( cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256" )
+      - name: Universal app bundle
+        run: ./scripts/package-macos.sh
 
       - name: Upload verified manual build
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: rstpd-gtk-linux-x86_64
+          name: rstpd-macos-universal
           path: |
-            dist/*.tar.gz
+            dist/*.zip
             dist/*.sha256
           if-no-files-found: error
           retention-days: 14

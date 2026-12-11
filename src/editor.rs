@@ -3,13 +3,6 @@ use crate::{
     languages::{self, Language},
     syntax::{self, Role},
 };
-use gtk::{
-    glib::{
-        self,
-        translate::{ToGlibPtr, from_glib_none},
-    },
-    prelude::*,
-};
 use std::{
     cell::Cell,
     ffi::{CString, c_char, c_void},
@@ -26,19 +19,29 @@ pub mod sci {
 use sci::*;
 
 unsafe extern "C" {
-    fn scintilla_new() -> *mut gtk::ffi::GtkWidget;
-    fn scintilla_send_message(
-        widget: *mut c_void,
+    fn rstpd_scintilla_new() -> *mut c_void;
+    fn rstpd_scintilla_release(view: *mut c_void);
+    fn rstpd_live_scintilla_count() -> i32;
+    fn rstpd_scintilla_destroy(view: *mut c_void);
+    fn rstpd_scintilla_send_message(
+        view: *mut c_void,
         message: u32,
         w_param: usize,
         l_param: isize,
     ) -> isize;
-    fn rstpd_document_release(document: *mut c_void);
-    fn rstpd_copy_notification(
-        source: *const c_void,
-        destination: *mut NativeNotification,
+    fn rstpd_scintilla_set_notify(
+        view: *mut c_void,
+        callback: extern "C" fn(*mut c_void, *const NativeNotification),
+        user_data: *mut c_void,
+        drop_data: extern "C" fn(*mut c_void),
         text_limit: usize,
     );
+    fn rstpd_scintilla_focus(view: *mut c_void);
+    fn rstpd_scintilla_has_focus(view: *mut c_void) -> bool;
+    fn rstpd_scintilla_set_drag_enabled(view: *mut c_void, enabled: bool);
+    fn rstpd_scintilla_set_can_focus(view: *mut c_void, enabled: bool);
+    fn rstpd_document_release(document: *mut c_void);
+    fn rstpd_test_emit_uri_notification(view: *mut c_void, text: *const c_char);
     fn CreateLexer(name: *const c_char) -> *mut c_void;
     fn GetLexerCount() -> i32;
     fn GetLexerName(index: u32, name: *mut c_char, len: i32);
@@ -56,6 +59,52 @@ struct NativeNotification {
     y: i32,
     text: *const u8,
     text_length: usize,
+}
+
+extern "C" fn notify_trampoline(user_data: *mut c_void, native: *const NativeNotification) {
+    if user_data.is_null() || native.is_null() {
+        return;
+    }
+    let native = unsafe { &*native };
+    let handler = unsafe { &*(user_data as *const Box<dyn Fn(Notification)>) };
+    let text = if native.code == SCN_URIDROPPED {
+        if native.text.is_null() {
+            eprintln!("rstpd: Scintilla emitted a URI drop without text.");
+            return;
+        }
+        if native.text_length > MAX_DOCUMENT_BYTES {
+            eprintln!("rstpd: Dropped URI list exceeds the {MAX_DOCUMENT_BYTES}-byte input limit.");
+            return;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(native.text, native.text_length) };
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Some(text.to_owned()),
+            Err(error) => {
+                eprintln!("rstpd: Dropped URI list is not valid UTF-8: {error}");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    handler(Notification {
+        code: native.code,
+        position: native.position,
+        ch: native.ch,
+        modification: native.modification,
+        updated: native.updated,
+        x: native.x,
+        y: native.y,
+        text,
+    });
+}
+
+extern "C" fn drop_notify_trampoline(user_data: *mut c_void) {
+    if !user_data.is_null() {
+        unsafe {
+            drop(Box::from_raw(user_data as *mut Box<dyn Fn(Notification)>));
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -229,10 +278,26 @@ impl Palette {
     }
 }
 
+struct Inner {
+    raw: NonNull<c_void>,
+    alive: Cell<bool>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        unsafe {
+            if self.alive.get() {
+                rstpd_scintilla_destroy(self.raw.as_ptr());
+                self.alive.set(false);
+            }
+            rstpd_scintilla_release(self.raw.as_ptr());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Editor {
-    widget: gtk::Widget,
-    alive: Rc<Cell<bool>>,
+    inner: Rc<Inner>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,21 +335,17 @@ impl Drop for DocumentHandle {
 }
 
 impl Editor {
-    /// Create an owning editor on GTK's initialized main thread.
+    /// Create an owning editor on AppKit's initialized main thread.
     pub fn new() -> Result<Self> {
-        if !gtk::is_initialized_main_thread() {
-            return Err("Initialize GTK on the UI thread before creating an editor.".into());
+        if !crate::cocoa::is_initialized() {
+            return Err("Initialize AppKit on the UI thread before creating an editor.".into());
         }
-        let raw = unsafe { scintilla_new() };
-        if raw.is_null() {
-            return Err("Could not create the native editor widget.".into());
-        }
-        // GtkWidget's conversion sinks the constructor's floating reference.
-        let widget: gtk::Widget = unsafe { from_glib_none(raw) };
-        let alive = Rc::new(Cell::new(true));
-        let destroyed = Rc::clone(&alive);
-        widget.connect_destroy(move |_| destroyed.set(false));
-        let editor = Self { widget, alive };
+        let raw = unsafe { rstpd_scintilla_new() };
+        let raw = NonNull::new(raw).ok_or("Could not create the native editor widget.")?;
+        let alive = Cell::new(true);
+        let editor = Self {
+            inner: Rc::new(Inner { raw, alive }),
+        };
         for (message, value) in [
             (SCI_SETCODEPAGE, 65001),
             (SCI_SETTABWIDTH, 4),
@@ -330,65 +391,45 @@ impl Editor {
         }
         Ok(editor)
     }
-    pub fn widget(&self) -> &gtk::Widget {
-        &self.widget
+    pub fn raw_view(&self) -> *mut c_void {
+        self.inner.raw.as_ptr()
     }
-    /// Notifications are copied while Scintilla's stack-owned signal payload is valid.
+    /// Marks this editor as destroyed by its owning window without releasing the view.
+    pub fn mark_destroyed(&self) {
+        self.inner.alive.set(false);
+    }
+    pub fn is_alive(&self) -> bool {
+        self.inner.alive.get()
+    }
+    pub fn has_focus(&self) -> bool {
+        self.assert_alive();
+        unsafe { rstpd_scintilla_has_focus(self.raw_view()) }
+    }
+    pub fn set_drag_enabled(&self, enabled: bool) {
+        self.assert_alive();
+        unsafe { rstpd_scintilla_set_drag_enabled(self.raw_view(), enabled) };
+    }
+    pub fn set_can_focus(&self, enabled: bool) {
+        self.assert_alive();
+        unsafe { rstpd_scintilla_set_can_focus(self.raw_view(), enabled) };
+    }
+    /// Notifications are copied while Scintilla's stack-owned payload is valid.
     pub fn connect_notify(&self, handler: impl Fn(Notification) + 'static) {
         self.assert_alive();
-        self.widget
-            .connect_local("sci-notify", false, move |values| {
-                let mut native = NativeNotification::default();
-                unsafe {
-                    let source = glib::gobject_ffi::g_value_get_boxed(values[2].to_glib_none().0);
-                    assert!(
-                        !source.is_null(),
-                        "Scintilla emitted an empty notification."
-                    );
-                    rstpd_copy_notification(source, &mut native, MAX_DOCUMENT_BYTES + 1);
-                }
-                let text = if native.code == SCN_URIDROPPED {
-                    if native.text.is_null() {
-                        glib::g_warning!("rstpd", "Scintilla emitted a URI drop without text.");
-                        return None;
-                    }
-                    if native.text_length > MAX_DOCUMENT_BYTES {
-                        glib::g_warning!(
-                            "rstpd",
-                            "Dropped URI list exceeds the {MAX_DOCUMENT_BYTES}-byte input limit."
-                        );
-                        return None;
-                    }
-                    let bytes =
-                        unsafe { std::slice::from_raw_parts(native.text, native.text_length) };
-                    match std::str::from_utf8(bytes) {
-                        Ok(text) => Some(text.to_owned()),
-                        Err(error) => {
-                            glib::g_warning!(
-                                "rstpd",
-                                "Dropped URI list is not valid UTF-8: {error}"
-                            );
-                            return None;
-                        }
-                    }
-                } else {
-                    None
-                };
-                handler(Notification {
-                    code: native.code,
-                    position: native.position,
-                    ch: native.ch,
-                    modification: native.modification,
-                    updated: native.updated,
-                    x: native.x,
-                    y: native.y,
-                    text,
-                });
-                None
-            });
+        let handler: Box<dyn Fn(Notification)> = Box::new(handler);
+        let user_data = Box::into_raw(Box::new(handler)) as *mut c_void;
+        unsafe {
+            rstpd_scintilla_set_notify(
+                self.raw_view(),
+                notify_trampoline,
+                user_data,
+                drop_notify_trampoline,
+                MAX_DOCUMENT_BYTES + 1,
+            );
+        }
     }
     fn assert_alive(&self) {
-        assert!(self.alive.get(), "Editor widget has been destroyed.");
+        assert!(self.inner.alive.get(), "Editor widget has been destroyed.");
     }
     pub fn send(&self, message: u32, w: usize, l: isize) -> isize {
         assert!(
@@ -402,7 +443,7 @@ impl Editor {
     /// ownership and mutability requirements. Only call on the control's UI thread.
     pub unsafe fn send_raw(&self, message: u32, w: usize, l: isize) -> isize {
         self.assert_alive();
-        unsafe { scintilla_send_message(self.widget.as_ptr().cast(), message, w, l) }
+        unsafe { rstpd_scintilla_send_message(self.raw_view(), message, w, l) }
     }
     pub fn create_document(&self) -> Result<DocumentHandle> {
         let raw = unsafe { self.send_raw(SCI_CREATEDOCUMENT, 0, 0) } as *mut c_void;
@@ -662,7 +703,7 @@ impl Editor {
             }
         }
         if edits.is_empty() {
-            return Err("Select text first. Alt+drag makes a rectangular selection.".into());
+            return Err("Select text first. Option+drag makes a rectangular selection.".into());
         }
         edits.sort_by_key(|(r, _)| r.start);
         let total = edits
@@ -1113,10 +1154,59 @@ impl Editor {
     }
     pub fn focus(&self) {
         self.assert_alive();
-        self.widget.grab_focus();
+        unsafe {
+            rstpd_scintilla_focus(self.raw_view());
+        }
+    }
+
+    pub fn emit_test_uri_drop(&self, bytes: &[u8]) {
+        self.assert_alive();
+        let payload = CString::new(bytes).expect("URI payload without NUL");
+        unsafe {
+            rstpd_test_emit_uri_notification(self.raw_view(), payload.as_ptr());
+        }
     }
 }
 
+/// Number of native editor views currently retained (used by leak tests).
+pub fn live_editor_count() -> i32 {
+    unsafe { rstpd_live_scintilla_count() }
+}
+
+/// Initializes AppKit for integration tests without taking desktop focus.
+pub fn init_app() -> Result<()> {
+    crate::cocoa::init(true)
+}
+
+/// Drains pending AppKit events deterministically.
+pub fn pump_events() {
+    crate::cocoa::pump_events();
+}
+
+/// Minimal `NSWindow` host used by integration tests that exercise real views.
+pub struct HostWindow {
+    window: crate::cocoa::Window,
+}
+
+impl HostWindow {
+    pub fn new(title: &str, width: i32, height: i32) -> Result<Self> {
+        let window = crate::cocoa::Window::new(title, width, height, 200, 120, || {}, |_| false)?;
+        Ok(Self { window })
+    }
+    pub fn add_editors(&self, editors: &[&Editor]) {
+        let views: Vec<*mut c_void> = editors.iter().map(|editor| editor.raw_view()).collect();
+        self.window.set_host_views(&views);
+    }
+    pub fn show(&self) {
+        self.window.show();
+    }
+    pub fn pump(&self) {
+        crate::cocoa::pump_events();
+    }
+    pub fn destroy(&self) {
+        self.window.destroy();
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

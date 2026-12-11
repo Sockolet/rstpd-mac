@@ -1,4 +1,3 @@
-use gtk::prelude::*;
 use rstpd::{
     editor::{self, Editor, Palette, sci::*},
     languages,
@@ -13,16 +12,13 @@ fn color_at(editor: &Editor, text: &str, needle: &str) -> isize {
 
 #[test]
 fn markdown_has_visible_syntax_in_both_themes() {
-    unsafe {
-        gtk::init().expect("GTK3 requires a display; run this test under xvfb-run when headless.");
-        let parent = gtk::Window::new(gtk::WindowType::Toplevel);
-        parent.set_default_size(900, 700);
+    {
+        editor::init_app().unwrap();
+        let parent = editor::HostWindow::new("rstpd", 900, 700).unwrap();
         let editor = Editor::new().unwrap();
-        parent.add(editor.widget());
-        parent.show_all();
-        while gtk::events_pending() {
-            gtk::main_iteration_do(false);
-        }
+        parent.add_editors(&[&editor]);
+        parent.show();
+        editor::pump_events();
         let document = editor.create_document().unwrap();
         editor.attach(&document);
         let catalog = languages::catalog(&editor::available_lexers());
@@ -118,5 +114,6 @@ fn markdown_has_visible_syntax_in_both_themes() {
             }
         }
         parent.destroy();
+        editor.mark_destroyed();
     }
 }

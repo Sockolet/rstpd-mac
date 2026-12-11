@@ -1,4 +1,5 @@
 use crate::{
+    cocoa::{self, Appearance, MOD_COMMAND, MOD_OPTION, MOD_SHIFT},
     comparison::{self, CompareOptions, Comparison},
     completion::{self, Api},
     core::{
@@ -17,10 +18,9 @@ use crate::{
     toolbar,
     udl::{self, Highlight},
 };
-use gtk::{gdk, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -85,6 +85,9 @@ const EOL_CRLF: usize = 1090;
 const EOL_LF: usize = 1091;
 const EOL_CR: usize = 1092;
 const ABOUT: usize = 1150;
+const HIDE: usize = 1100;
+const HIDE_OTHERS: usize = 1101;
+const SHOW_ALL: usize = 1102;
 const SEARCH_CLOSE: usize = 1160;
 const COMPLETE: usize = 1161;
 const FIND_ALL_CURRENT: usize = 1170;
@@ -138,60 +141,58 @@ const TOOLS: &[toolbar::Button] = &[
     toolbar::Button {
         command: NEW,
         name: "New",
-        tooltip: "New document (Ctrl+N)",
-        icon: "document-new-symbolic",
+        tooltip: "New document (Cmd+N)",
+        icon: "doc.badge.plus",
     },
     toolbar::Button {
         command: OPEN,
         name: "Open",
-        tooltip: "Open file (Ctrl+O)",
-        icon: "document-open-symbolic",
+        tooltip: "Open file (Cmd+O)",
+        icon: "folder",
     },
     toolbar::Button {
         command: SAVE,
         name: "Save",
-        tooltip: "Save document (Ctrl+S)",
-        icon: "document-save-symbolic",
+        tooltip: "Save document (Cmd+S)",
+        icon: "square.and.arrow.down",
     },
     toolbar::Button {
         command: FIND,
         name: "Find",
-        tooltip: "Find and replace (Ctrl+F)",
-        icon: "edit-find-symbolic",
+        tooltip: "Find and replace (Cmd+F)",
+        icon: "magnifyingglass",
     },
     toolbar::Button {
         command: SPLIT,
         name: "Split",
-        tooltip: "Toggle split view (Ctrl+Alt+Right)",
-        icon: "view-dual-symbolic",
+        tooltip: "Toggle split view (Opt+Cmd+Right)",
+        icon: "rectangle.split.2x1",
     },
     toolbar::Button {
         command: COMPARE,
         name: "Compare",
         tooltip: "Compare active tab with next tab",
-        icon: "view-restore-symbolic",
+        icon: "arrow.left.arrow.right",
     },
     toolbar::Button {
         command: JSON_TREE,
         name: "JSON tree",
-        tooltip: "Toggle JSON tree (Ctrl+Alt+T)",
-        icon: "view-list-bullet-symbolic",
+        tooltip: "Toggle JSON tree (Opt+Cmd+T)",
+        icon: "list.bullet.indent",
     },
     toolbar::Button {
         command: MAP,
         name: "Document map",
         tooltip: "Toggle document map",
-        icon: "view-list-symbolic",
+        icon: "doc.plaintext",
     },
 ];
 
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
-    static TABS_UPDATING: Cell<bool> = const { Cell::new(false) };
-    static TREE_UPDATING: Cell<bool> = const { Cell::new(false) };
-    static SYMBOLS_UPDATING: Cell<bool> = const { Cell::new(false) };
 }
 
+#[allow(dead_code)]
 enum Event {
     Launch(LaunchRequest),
     Command(usize),
@@ -205,6 +206,7 @@ enum Event {
     SplitTab(usize, u64),
     CloneTab(usize, u64),
     CompareTabs(u64, u64),
+    TabMenu(usize, u64, u32),
     StepTab(usize, u64, bool),
     NextTab(bool),
     OtherPane,
@@ -237,63 +239,92 @@ fn queue(event: Event) {
     });
 }
 
-fn empty_tab_strip_press(pane: usize, kind: gdk::EventType, button: u32) -> glib::Propagation {
-    if kind == gdk::EventType::DoubleButtonPress && button == 1 {
-        queue(Event::NewInPane(pane));
-        glib::Propagation::Stop
-    } else {
-        glib::Propagation::Proceed
-    }
-}
-
-fn message(
-    parent: Option<&gtk::Window>,
-    text: &str,
-    kind: gtk::MessageType,
-    buttons: &[(&str, gtk::ResponseType)],
-) -> gtk::ResponseType {
+fn message(parent: Option<&cocoa::Window>, text: &str, kind: i32, buttons: &[&str]) -> i32 {
     #[cfg(test)]
     assert!(
         tests::consume_expected_message(),
         "Unexpected native dialog: {text}"
     );
-    let dialog = gtk::MessageDialog::new(
-        parent,
-        gtk::DialogFlags::MODAL,
-        kind,
-        gtk::ButtonsType::None,
-        text,
-    );
-    dialog.set_title("rstpd");
-    dialog.add_buttons(buttons);
-    dialog.set_default_response(gtk::ResponseType::Cancel);
-    let response = dialog.run();
-    dialog.close();
-    response
+    cocoa::alert(parent, text, kind, buttons)
 }
 
 pub fn show_error(error: &str) {
     eprintln!("rstpd: {error}");
-    if gtk::is_initialized_main_thread() {
-        message(
-            None,
-            error,
-            gtk::MessageType::Error,
-            &[("_Close", gtk::ResponseType::Close)],
-        );
+    if cocoa::is_initialized() {
+        message(None, error, cocoa::ALERT_ERROR, &["Close"]);
     }
 }
 
-fn confirm(window: &gtk::Window, text: &str) -> bool {
+fn confirm(window: &cocoa::Window, text: &str) -> bool {
     message(
         Some(window),
         text,
-        gtk::MessageType::Warning,
-        &[
-            ("_Cancel", gtk::ResponseType::Cancel),
-            ("_Continue", gtk::ResponseType::Yes),
-        ],
-    ) == gtk::ResponseType::Yes
+        cocoa::ALERT_WARNING,
+        &["Cancel", "Continue"],
+    ) == 1
+}
+
+fn percent_decode(text: &str) -> Result<Vec<u8>> {
+    let bytes = text.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let Some(high) = bytes
+                .get(index + 1)
+                .copied()
+                .and_then(|byte| (byte as char).to_digit(16))
+            else {
+                return Err(format!("Invalid percent escape in dropped file: {text}"));
+            };
+            let Some(low) = bytes
+                .get(index + 2)
+                .copied()
+                .and_then(|byte| (byte as char).to_digit(16))
+            else {
+                return Err(format!("Invalid percent escape in dropped file: {text}"));
+            };
+            output.push(((high << 4) | low) as u8);
+            index += 3;
+        } else {
+            output.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Ok(output)
+}
+
+fn parse_dropped_paths(text: &str) -> Vec<Result<PathBuf>> {
+    let mut paths = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("file://") {
+            let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+            if !rest.starts_with('/') {
+                paths.push(Err(format!("Only local file drops are supported: {line}")));
+                continue;
+            }
+            match percent_decode(rest) {
+                Ok(bytes) if bytes.contains(&0) => {
+                    paths.push(Err(format!("Only local file drops are supported: {line}")))
+                }
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(path) => paths.push(Ok(PathBuf::from(path))),
+                    Err(error) => paths.push(Err(format!(
+                        "Only local file drops are supported: {line}: {error}"
+                    ))),
+                },
+                Err(error) => paths.push(Err(error)),
+            }
+        } else if line.starts_with('/') {
+            paths.push(Ok(PathBuf::from(line)));
+        } else {
+            paths.push(Err(format!("Only local file drops are supported: {line}")));
+        }
+    }
+    paths
 }
 
 fn canonical_destination(path: &Path) -> Result<PathBuf> {
@@ -315,188 +346,55 @@ fn canonical_destination(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn editor_font_description(font: &EditorFont) -> gtk::pango::FontDescription {
-    let mut description = gtk::pango::FontDescription::new();
-    description.set_family(font.family());
-    description.set_size((font.size_hundredths() as i32 * gtk::pango::SCALE + 50) / 100);
-    description
+fn add_menu_item(
+    items: &mut Vec<cocoa::MenuItem>,
+    menu: &cocoa::Menu,
+    command: usize,
+    label: &str,
+    key: &str,
+    modifiers: u32,
+    checkable: bool,
+) -> Option<usize> {
+    let item = menu
+        .add_item(
+            label,
+            command as u32,
+            key,
+            modifiers,
+            checkable,
+            |command| {
+                queue(Event::Command(command as usize));
+            },
+        )
+        .ok()?;
+    items.push(item);
+    Some(items.len() - 1)
 }
 
-fn editor_font_from_description(description: &gtk::pango::FontDescription) -> Result<EditorFont> {
-    if description.is_size_absolute() {
-        return Err("Choose an editor font size in points, not pixels.".into());
-    }
-    let family = description.family().ok_or("Select a font family.")?;
-    let scale = i64::from(gtk::pango::SCALE);
-    let size = u32::try_from((i64::from(description.size()) * 100 + scale / 2) / scale)
-        .map_err(|_| "Editor font size must be between 4 and 72 points.")?;
-    EditorFont::new(family.as_str(), size)
+fn menu_item(items: &mut Vec<cocoa::MenuItem>, menu: &cocoa::Menu, command: usize, label: &str) {
+    let _ = add_menu_item(items, menu, command, label, "", 0, false);
 }
 
-fn menu_item(menu: &gtk::Menu, command: usize, label: &str) {
-    if command == 0 {
-        menu.append(&gtk::SeparatorMenuItem::new());
-        return;
-    }
-    let item = gtk::MenuItem::with_label(label);
-    item.connect_activate(move |_| queue(Event::Command(command)));
-    menu.append(&item);
-}
-
-fn submenu(parent: &impl IsA<gtk::MenuShell>, label: &str) -> gtk::Menu {
-    let item = gtk::MenuItem::with_mnemonic(label);
-    let menu = gtk::Menu::new();
-    item.set_submenu(Some(&menu));
-    parent.append(&item);
-    menu
+fn submenu(parent: &cocoa::Menu, label: &str) -> Option<cocoa::Menu> {
+    parent.add_submenu(label).ok()
 }
 
 struct SearchBar {
-    container: gtk::Grid,
-    query: gtk::Entry,
-    replace: gtk::Entry,
-    mode: gtk::ComboBoxText,
-    case: gtk::CheckButton,
-    word: gtk::CheckButton,
-    buttons: Vec<(usize, gtk::Button)>,
-    folder_controls: gtk::Grid,
-    directory: gtk::Entry,
-    filters: gtk::Entry,
-    recursive: gtk::CheckButton,
-    hidden: gtk::CheckButton,
+    view: cocoa::SearchBar,
     folder_visible: bool,
     visible: bool,
 }
 
 impl SearchBar {
-    fn new() -> Self {
-        let container = gtk::Grid::new();
-        container.set_row_spacing(8);
-        container.set_column_spacing(8);
-        container.set_margin_start(8);
-        container.set_margin_end(8);
-        container.set_margin_top(8);
-        container.set_margin_bottom(8);
-        let query = gtk::Entry::new();
-        query.set_placeholder_text(Some("Find text or expression"));
-        query.set_tooltip_text(Some("Find text or expression"));
-        query.set_max_length(32768);
-        query.set_hexpand(true);
-        query.set_has_frame(true);
-        query.set_width_chars(18);
-        query.connect_activate(|_| queue(Event::Command(FIND_NEXT)));
-        let replace = gtk::Entry::new();
-        replace.set_placeholder_text(Some("Replace with"));
-        replace.set_tooltip_text(Some("Replacement text; regex captures use $1 or ${name}"));
-        replace.set_max_length(32768);
-        replace.set_hexpand(true);
-        replace.set_has_frame(true);
-        replace.connect_activate(|_| queue(Event::Command(REPLACE)));
-        let mode = gtk::ComboBoxText::new();
-        for label in ["Normal", "Extended (\\n, \\t)", "Regex ($1 captures)"] {
-            mode.append_text(label);
-        }
-        mode.set_active(Some(0));
-        let case = gtk::CheckButton::with_label("Match case");
-        let word = gtk::CheckButton::with_label("Whole word");
-        for (row, label, target) in [
-            (0, "_Find:", query.upcast_ref::<gtk::Widget>()),
-            (1, "_Replace:", replace.upcast_ref::<gtk::Widget>()),
-            (2, "_Mode:", mode.upcast_ref::<gtk::Widget>()),
-        ] {
-            let label = gtk::Label::with_mnemonic(label);
-            label.set_xalign(0.0);
-            label.set_mnemonic_widget(Some(target));
-            container.attach(&label, 0, row, 1, 1);
-        }
-        container.attach(&query, 1, 0, 1, 1);
-        container.attach(&replace, 1, 1, 1, 1);
-        let options = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        options.pack_start(&mode, false, false, 0);
-        options.pack_start(&case, false, false, 0);
-        options.pack_start(&word, false, false, 0);
-        container.attach(&options, 1, 2, 2, 1);
-        let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let replacements = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let all = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        container.attach(&navigation, 2, 0, 1, 1);
-        container.attach(&replacements, 2, 1, 1, 1);
-        container.attach(&all, 1, 3, 2, 1);
-        let mut buttons = Vec::new();
-        for (label, command, row) in [
-            ("Previous", FIND_PREVIOUS, &navigation),
-            ("Next", FIND_NEXT, &navigation),
-            ("Close", SEARCH_CLOSE, &navigation),
-            ("Replace", REPLACE, &replacements),
-            ("Replace all", REPLACE_ALL, &replacements),
-            ("Find all: current document", FIND_ALL_CURRENT, &all),
-            ("Find all: all open documents", FIND_ALL_OPEN, &all),
-        ] {
-            let button = action_button(label, command);
-            row.pack_start(&button, false, false, 0);
-            buttons.push((command, button));
-        }
-        let folder_controls = gtk::Grid::new();
-        folder_controls.set_column_spacing(8);
-        folder_controls.set_row_spacing(8);
-        let directory = gtk::Entry::new();
-        directory.set_hexpand(true);
-        directory.set_placeholder_text(Some("Folder to search"));
-        directory.set_tooltip_text(Some("Search files on disk, not unsaved tab contents"));
-        let filters = gtk::Entry::new();
-        filters.set_text("*");
-        filters.set_tooltip_text(Some(
-            "File glob filters, for example *.rs;*.txt;!generated*",
-        ));
-        let recursive = gtk::CheckButton::with_label("Include subfolders");
-        recursive.set_active(true);
-        let hidden = gtk::CheckButton::with_label("Include hidden files");
-        for (row, caption, field) in [(0, "_Folder:", &directory), (1, "File _filters:", &filters)]
-        {
-            let label = gtk::Label::with_mnemonic(caption);
-            label.set_xalign(0.0);
-            label.set_mnemonic_widget(Some(field));
-            folder_controls.attach(&label, 0, row, 1, 1);
-            folder_controls.attach(field, 1, row, 1, 1);
-        }
-        for (row, label, command) in [
-            (0, "Choose folder...", FIND_FOLDER),
-            (1, "Find in files", FIND_FILES_RUN),
-        ] {
-            let button = action_button(label, command);
-            folder_controls.attach(&button, 2, row, 1, 1);
-            buttons.push((command, button));
-        }
-        let options = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        options.pack_start(&recursive, false, false, 0);
-        options.pack_start(&hidden, false, false, 0);
-        folder_controls.attach(&options, 1, 2, 2, 1);
-        container.attach(&folder_controls, 0, 4, 3, 1);
-        Self {
-            container,
-            query,
-            replace,
-            mode,
-            case,
-            word,
-            buttons,
-            folder_controls,
-            directory,
-            filters,
-            recursive,
-            hidden,
+    fn new() -> Result<Self> {
+        Ok(Self {
+            view: cocoa::SearchBar::new(FIND_NEXT as u32, REPLACE as u32, |command| {
+                queue(Event::Command(command as usize));
+            })?,
             folder_visible: false,
             visible: false,
-        }
+        })
     }
-}
-
-fn action_button(label: &str, command: usize) -> gtk::Button {
-    let button = gtk::Button::with_label(label);
-    button.set_relief(gtk::ReliefStyle::Normal);
-    button.set_tooltip_text(Some(label));
-    button.connect_clicked(move |_| queue(Event::Command(command)));
-    button
 }
 
 struct SearchTask {
@@ -511,10 +409,8 @@ impl Drop for SearchTask {
 }
 
 struct ResultPanel {
-    container: gtk::Box,
-    title: gtk::Label,
+    view: cocoa::ResultPanel,
     editor: Editor,
-    buttons: Vec<(usize, gtk::Button)>,
     visible: bool,
     data: Option<SearchResults>,
     links: Vec<ResultLink>,
@@ -523,68 +419,20 @@ struct ResultPanel {
 }
 impl ResultPanel {
     fn new() -> Result<Self> {
-        let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        header.set_margin_start(8);
-        header.set_margin_end(8);
-        header.set_margin_top(4);
-        header.set_margin_bottom(4);
-        let title = gtk::Label::new(Some("Search results"));
-        title.set_xalign(0.0);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        title.set_width_chars(16);
-        title.set_max_width_chars(40);
-        header.pack_start(&title, true, true, 0);
-        let mut buttons = Vec::new();
-        for (label, command) in [
-            ("Previous", RESULTS_PREVIOUS),
-            ("Next", RESULTS_NEXT),
-            ("Cancel", RESULTS_CANCEL),
-            ("Clear", RESULTS_CLEAR),
-            ("Close", RESULTS_CLOSE),
-        ] {
-            let button = action_button(label, command);
-            if matches!(command, RESULTS_PREVIOUS | RESULTS_NEXT | RESULTS_CANCEL) {
-                button.set_sensitive(false);
-            }
-            header.pack_start(&button, false, false, 0);
-            buttons.push((command, button));
-        }
-        container.pack_start(&header, false, false, 0);
         let editor = Editor::new()?;
-        editor.widget().set_size_request(-1, 90);
-        editor.widget().drag_dest_unset();
+        editor.set_drag_enabled(false);
         editor.set_read_only_text("Use Find All to search the current document or all open tabs.\nDouble-click a result or press Enter to navigate. F4 / Shift+F4: next / previous match.\n")?;
         editor.connect_notify(|notification| {
             if notification.code == SCN_DOUBLECLICK && notification.position >= 0 {
                 queue(Event::ResultActivate(notification.position as usize));
             }
         });
-        editor.widget().connect_key_press_event(|_, event| {
-            if !event
-                .state()
-                .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::MOD1_MASK)
-            {
-                let command = match event.keyval() {
-                    gdk::keys::constants::Return | gdk::keys::constants::KP_Enter => {
-                        Some(RESULTS_ACTIVATE)
-                    }
-                    gdk::keys::constants::Escape => Some(RESULTS_CLOSE),
-                    _ => None,
-                };
-                if let Some(command) = command {
-                    queue(Event::Command(command));
-                    return glib::Propagation::Stop;
-                }
-            }
-            glib::Propagation::Proceed
-        });
-        container.pack_start(editor.widget(), true, true, 0);
+        let view = cocoa::ResultPanel::new(&editor, |command| {
+            queue(Event::Command(command as usize));
+        })?;
         Ok(Self {
-            container,
-            title,
+            view,
             editor,
-            buttons,
             visible: false,
             data: None,
             links: Vec::new(),
@@ -593,7 +441,7 @@ impl ResultPanel {
         })
     }
     fn has_focus(&self) -> bool {
-        self.editor.widget().has_focus()
+        self.view.has_focus()
     }
 }
 
@@ -606,12 +454,6 @@ struct Document {
     revision: u64,
     styled_revision: Option<u64>,
     last_edit: Instant,
-}
-
-struct TabHeader {
-    page: gtk::Box,
-    label: gtk::Label,
-    pinned: Rc<Cell<bool>>,
 }
 
 fn document_position(documents: &[Document], id: u64) -> Option<usize> {
@@ -646,24 +488,21 @@ struct HighlightResult {
 }
 
 struct App {
-    window: gtk::Window,
-    menu: gtk::MenuBar,
-    tabs: [gtk::Notebook; 2],
-    tab_pages: [RefCell<HashMap<u64, TabHeader>>; 2],
+    window: cocoa::Window,
+    menu: cocoa::MenuBar,
+    #[allow(dead_code)]
+    toolbar: Option<cocoa::Toolbar>,
+    tabs: [cocoa::TabBar; 2],
     tab_current: Rc<Cell<u64>>,
-    tab_width: [Rc<Cell<i32>>; 2],
     groups: [Vec<u64>; 2],
-    status: gtk::Label,
+    status: cocoa::StatusBar,
     search: SearchBar,
-    content: gtk::Paned,
+    content: cocoa::Workspace,
     results: ResultPanel,
-    tree: gtk::TreeView,
-    tree_store: gtk::TreeStore,
-    tree_scroll: gtk::ScrolledWindow,
-    map_box: gtk::EventBox,
+    tree: cocoa::JsonTree,
+    map_box: cocoa::MapOverlay,
     editors: [Editor; 2],
-    pane_frames: [gtk::Overlay; 2],
-    pane_boxes: [gtk::Box; 2],
+    pane_frames: [cocoa::ComparePane; 2],
     pane_ids: [Rc<Cell<u64>>; 2],
     scratch: Editor,
     map: Editor,
@@ -678,20 +517,18 @@ struct App {
     theme: String,
     editor_font: EditorFont,
     show_symbols: ShowSymbols,
-    symbol_items: Vec<(usize, gtk::CheckMenuItem)>,
-    monitor_item: Option<gtk::CheckMenuItem>,
+    menu_items: Vec<cocoa::MenuItem>,
+    symbol_items: Vec<(usize, usize)>,
+    monitor_item: Option<usize>,
     monitor_files: bool,
     monitor: Monitor,
     monitor_busy: bool,
     last_monitor: Instant,
-    desktop_settings: Option<gio::Settings>,
-    fallback_dark: bool,
     map_visible: bool,
     tree_visible: bool,
     wrap: bool,
     json_nodes: Vec<JsonNode>,
     json_document: Option<u64>,
-    json_handles: Vec<gtk::TreeIter>,
     json_due: Option<Instant>,
     json_rx: Option<mpsc::Receiver<JsonResult>>,
     highlight_rx: Option<mpsc::Receiver<HighlightResult>>,
@@ -723,6 +560,28 @@ struct App {
     _lock: session::SessionLock,
 }
 
+fn make_tab_bar(pane: usize) -> Result<cocoa::TabBar> {
+    cocoa::TabBar::new(
+        pane as u32,
+        move |pane, id| queue(Event::Tab(pane as usize, id)),
+        move |pane, id| queue(Event::CloseTab(pane as usize, id)),
+        move |pane, id, target| queue(Event::MoveTab(pane as usize, id, target as usize)),
+        move |pane| queue(Event::NewInPane(pane as usize)),
+        move |pane, id, action| queue(Event::TabMenu(pane as usize, id, action)),
+    )
+}
+
+fn make_compare_pane(
+    pane: usize,
+    tab_bar: &cocoa::TabBar,
+    editor: &Editor,
+    id: Rc<Cell<u64>>,
+) -> Result<cocoa::ComparePane> {
+    cocoa::ComparePane::new(tab_bar, editor, move |delta| {
+        queue(Event::CompareScroll(pane, id.get(), delta as isize))
+    })
+}
+
 impl App {
     #[cfg(test)]
     fn new(directory: &Path) -> Result<Self> {
@@ -733,131 +592,23 @@ impl App {
     fn new_with_lock(directory: &Path, lock: session::SessionLock) -> Result<Self> {
         let recovery_path = directory.join("session.json");
         let (session, startup_warning) = session::load_or_quarantine(&recovery_path)?;
-        let settings = gtk::Settings::default().ok_or("GTK settings are unavailable.")?;
-        let fallback_dark = settings.property::<bool>("gtk-application-prefer-dark-theme")
-            || settings
-                .property::<Option<String>>("gtk-theme-name")
-                .is_some_and(|name| name.ends_with("-dark"));
-        let desktop_settings = gio::SettingsSchemaSource::default()
-            .and_then(|source| source.lookup("org.gnome.desktop.interface", true))
-            .filter(|schema| schema.has_key("color-scheme"))
-            .map(|schema| gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, None));
-        if let Some(settings) = &desktop_settings {
-            settings.connect_changed(Some("color-scheme"), |_, _| queue(Event::Theme));
-        }
-        settings.set_property("gtk-theme-name", "Adwaita");
-        let window = gtk::Window::new(gtk::WindowType::Toplevel);
-        window.set_title("rstpd");
-        window.set_icon_name(Some("text-editor"));
-        window.set_default_size(1280, 840);
-        window.set_size_request(780, 480);
-        window.connect_delete_event(|_, _| {
-            queue(Event::Close);
-            glib::Propagation::Stop
-        });
-        window.connect_key_press_event(|_, key| keyboard(key));
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        window.add(&root);
-        let menu = gtk::MenuBar::new();
-        root.pack_start(&menu, false, false, 0);
-        root.pack_start(
-            &toolbar::build(TOOLS, |id| queue(Event::Command(id))),
-            false,
-            false,
-            0,
-        );
-        let tabs = [gtk::Notebook::new(), gtk::Notebook::new()];
-        let tab_strips = [
-            gtk::Box::new(gtk::Orientation::Horizontal, 0),
-            gtk::Box::new(gtk::Orientation::Horizontal, 0),
-        ];
-        let tab_width = [Rc::new(Cell::new(1)), Rc::new(Cell::new(1))];
-        for (pane, notebook) in tabs.iter().enumerate() {
-            notebook.set_scrollable(true);
-            notebook.set_show_border(false);
-            notebook.set_can_focus(false);
-            notebook.set_hexpand(false);
-            notebook.connect_switch_page(move |_, page, _| {
-                if !TABS_UPDATING.with(Cell::get)
-                    && let Ok(id) = page.widget_name().parse::<u64>()
-                {
-                    queue(Event::Tab(pane, id));
-                }
-            });
-            notebook.connect_page_reordered(move |_, page, position| {
-                if !TABS_UPDATING.with(Cell::get)
-                    && let Ok(id) = page.widget_name().parse::<u64>()
-                {
-                    queue(Event::MoveTab(pane, id, position as usize));
-                }
-            });
-            let empty_strip = gtk::EventBox::new();
-            empty_strip.set_visible_window(false);
-            empty_strip.set_size_request(48, -1);
-            empty_strip.set_tooltip_text(Some(
-                "Double-click this empty tab-strip area to create a new document",
-            ));
-            empty_strip.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
-            empty_strip.connect_button_press_event(move |_, event| {
-                empty_tab_strip_press(pane, event.event_type(), event.button())
-            });
-            let strip = &tab_strips[pane];
-            strip.pack_start(notebook, false, false, 0);
-            strip.pack_start(&empty_strip, true, true, 0);
-            let width = tab_width[pane].clone();
-            let notebook = notebook.clone();
-            strip.connect_size_allocate(move |_, allocation| {
-                // Scrollable notebooks request one tab; retain full headers when they fit.
-                let width = width.get().min((allocation.width() - 48).max(1));
-                notebook.size_allocate(&gtk::Allocation::new(
-                    allocation.x(),
-                    allocation.y(),
-                    width,
-                    allocation.height(),
-                ));
-                empty_strip.size_allocate(&gtk::Allocation::new(
-                    allocation.x() + width,
-                    allocation.y(),
-                    (allocation.width() - width).max(1),
-                    allocation.height(),
-                ));
-            });
-        }
-        let search = SearchBar::new();
-        root.pack_start(&search.container, false, false, 0);
-        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        let content = gtk::Paned::new(gtk::Orientation::Vertical);
-        content.set_wide_handle(true);
-        content.pack1(&body, true, false);
-        root.pack_start(&content, true, true, 0);
-        let tree_store = gtk::TreeStore::new(&[String::static_type(), u32::static_type()]);
-        let tree = gtk::TreeView::with_model(&tree_store);
-        tree.set_headers_visible(false);
-        tree.set_enable_tree_lines(true);
-        tree.set_tooltip_column(0);
-        let column = gtk::TreeViewColumn::new();
-        let cell = gtk::CellRendererText::new();
-        TreeViewColumnExt::pack_start(&column, &cell, true);
-        TreeViewColumnExt::add_attribute(&column, &cell, "text", 0);
-        tree.append_column(&column);
-        tree.selection().connect_changed(|selection| {
-            if !TREE_UPDATING.with(Cell::get)
-                && let Some((model, iter)) = selection.selected()
-            {
-                match model.value(&iter, 1).get::<u32>() {
-                    Ok(index) => queue(Event::Tree(index as usize)),
-                    Err(error) => queue(Event::Error(format!(
-                        "Invalid JSON tree selection: {error}"
-                    ))),
-                }
-            }
-        });
-        let tree_scroll =
-            gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
-        tree_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
-        tree_scroll.set_size_request(260, -1);
-        tree_scroll.add(&tree);
-        body.pack_start(&tree_scroll, false, true, 0);
+        cocoa::set_theme_handler(|| queue(Event::Theme));
+        let mut window = cocoa::Window::new(
+            "rstpd",
+            1280,
+            840,
+            780,
+            480,
+            || queue(Event::Close),
+            keyboard,
+        )?;
+        window.register_file_drop(|path| queue(Event::Uris(path)));
+        let menu = cocoa::MenuBar::new()?;
+        menu.install();
+        let toolbar = toolbar::attach(&window, TOOLS, |id| queue(Event::Command(id)));
+        let search = SearchBar::new()?;
+        let status = cocoa::StatusBar::new()?;
+        let tree = cocoa::JsonTree::new(|index| queue(Event::Tree(index as usize)))?;
         let editors = [Editor::new()?, Editor::new()?];
         let pane_ids = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
         for (pane, editor) in editors.iter().enumerate() {
@@ -884,116 +635,31 @@ impl App {
                 }
             });
         }
-        let split = gtk::Paned::new(gtk::Orientation::Horizontal);
-        let pane_frames = [gtk::Overlay::new(), gtk::Overlay::new()];
-        let pane_boxes = [
-            gtk::Box::new(gtk::Orientation::Vertical, 0),
-            gtk::Box::new(gtk::Orientation::Vertical, 0),
+        let tabs = [make_tab_bar(0)?, make_tab_bar(1)?];
+        let pane_frames = [
+            make_compare_pane(0, &tabs[0], &editors[0], pane_ids[0].clone())?,
+            make_compare_pane(1, &tabs[1], &editors[1], pane_ids[1].clone())?,
         ];
-        for (pane, frame) in pane_frames.iter().enumerate() {
-            let background = gtk::EventBox::new();
-            background.set_size_request(80, 60);
-            background.add_events(gdk::EventMask::SCROLL_MASK | gdk::EventMask::SMOOTH_SCROLL_MASK);
-            let id = pane_ids[pane].clone();
-            background.connect_scroll_event(move |_, event| {
-                let delta = match event.direction() {
-                    gdk::ScrollDirection::Up => -3,
-                    gdk::ScrollDirection::Down => 3,
-                    _ => (event.delta().1 * 3.0).round() as isize,
-                };
-                queue(Event::CompareScroll(pane, id.get(), delta));
-                glib::Propagation::Stop
-            });
-            frame.add(&background);
-            frame.add_overlay(editors[pane].widget());
-            pane_boxes[pane].pack_start(&tab_strips[pane], false, false, 0);
-            pane_boxes[pane].pack_start(frame, true, true, 0);
-            // Leading comparison rows must not increase the window's minimum height.
-            frame.connect_get_child_position(|frame, child| {
-                let height = frame.allocated_height().max(1);
-                if child.margin_top() >= height {
-                    child.set_margin_top(height - 1);
-                }
-                Some(gdk::Rectangle::new(
-                    0,
-                    0,
-                    frame.allocated_width().max(1),
-                    height,
-                ))
-            });
-        }
-        split.pack1(&pane_boxes[0], true, false);
-        split.pack2(&pane_boxes[1], true, false);
-        body.pack_start(&split, true, true, 0);
         let scratch = Editor::new()?;
         let map = Editor::new()?;
-        map.widget().set_can_focus(false);
-        map.widget().drag_dest_unset();
-        let map_box = gtk::EventBox::new();
-        map_box.set_above_child(true);
-        map_box.set_visible_window(false);
-        map_box.set_size_request(115, -1);
-        map_box.add(map.widget());
-        map_box.add_events(
-            gdk::EventMask::BUTTON_PRESS_MASK
-                | gdk::EventMask::POINTER_MOTION_MASK
-                | gdk::EventMask::SCROLL_MASK
-                | gdk::EventMask::SMOOTH_SCROLL_MASK,
-        );
-        map_box.connect_button_press_event(|_, event| {
-            if event.button() == 1 {
-                queue(Event::Map(event.position().1 as i32));
-            }
-            glib::Propagation::Stop
-        });
-        map_box.connect_motion_notify_event(|_, event| {
-            if event.state().contains(gdk::ModifierType::BUTTON1_MASK) {
-                queue(Event::Map(event.position().1 as i32));
-            }
-            glib::Propagation::Stop
-        });
-        map_box.connect_scroll_event(|_, event| {
-            let delta = match event.direction() {
-                gdk::ScrollDirection::Up => -3,
-                gdk::ScrollDirection::Down => 3,
-                _ => (event.delta().1 * 3.0).round() as isize,
-            };
-            queue(Event::MapScroll(delta));
-            glib::Propagation::Stop
-        });
-        body.pack_end(&map_box, false, false, 0);
+        map.set_can_focus(false);
+        map.set_drag_enabled(false);
+        let map_box = cocoa::MapOverlay::new(
+            &map,
+            |y| queue(Event::Map(y)),
+            |delta| queue(Event::MapScroll(delta as isize)),
+        )?;
         let results = ResultPanel::new()?;
-        content.pack2(&results.container, false, false);
-        let status = gtk::Label::new(None);
-        status.set_xalign(0.0);
-        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        status.set_margin_start(10);
-        status.set_margin_end(10);
-        status.set_margin_top(6);
-        status.set_margin_bottom(6);
-        root.pack_end(&status, false, false, 0);
-        window.drag_dest_set(
-            gtk::DestDefaults::ALL,
-            &[gtk::TargetEntry::new(
-                "text/uri-list",
-                gtk::TargetFlags::OTHER_APP,
-                0,
-            )],
-            gdk::DragAction::COPY,
-        );
-        window.connect_drag_data_received(|_, context, _, _, data, _, time| {
-            let uris = data.uris();
-            let accepted = !uris.is_empty();
-            if accepted {
-                queue(Event::Uris(
-                    uris.iter()
-                        .map(|uri| uri.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ));
-            }
-            context.drag_finish(accepted, false, time);
-        });
+        let content = cocoa::Workspace::new(
+            &window,
+            &search.view,
+            &tree,
+            &pane_frames[0],
+            &pane_frames[1],
+            &map_box,
+            &results.view,
+            &status,
+        )?;
         let mut languages = languages::catalog(&editor::available_lexers());
         for definition in session.custom_languages {
             languages::add_custom(&mut languages, definition)?;
@@ -1001,22 +667,18 @@ impl App {
         let mut app = Self {
             window,
             menu,
+            toolbar,
             tabs,
-            tab_pages: Default::default(),
             tab_current: Rc::new(Cell::new(0)),
-            tab_width,
             groups: Default::default(),
             status,
             search,
             content,
             results,
             tree,
-            tree_store,
-            tree_scroll,
             map_box,
             editors,
             pane_frames,
-            pane_boxes,
             pane_ids,
             scratch,
             map,
@@ -1031,20 +693,18 @@ impl App {
             theme: session.theme,
             editor_font: session.editor_font,
             show_symbols: session.show_symbols,
+            menu_items: Vec::new(),
             symbol_items: Vec::new(),
             monitor_item: None,
             monitor_files: session.monitor_files,
             monitor: Monitor::new(),
             monitor_busy: false,
             last_monitor: Instant::now(),
-            desktop_settings,
-            fallback_dark,
             map_visible: false,
             tree_visible: false,
             wrap: false,
             json_nodes: Vec::new(),
             json_document: None,
-            json_handles: Vec::new(),
             json_due: None,
             json_rx: None,
             highlight_rx: None,
@@ -1187,167 +847,179 @@ impl App {
         self.update_status();
     }
     fn layout(&self) {
-        self.search.container.set_visible(self.search.visible);
+        self.search.view.set_visible(self.search.visible);
         self.search
-            .folder_controls
-            .set_visible(self.search.folder_visible);
-        self.tree_scroll.set_visible(self.tree_visible);
+            .view
+            .set_folder_visible(self.search.folder_visible);
+        self.content.set_search_visible(self.search.visible);
+        self.content.set_tree_visible(self.tree_visible);
+        self.content.set_map_visible(self.map_visible);
+        self.content.set_pane_visible(1, self.secondary.is_some());
+        self.content.set_results_visible(self.results.visible);
+        self.tree.set_visible(self.tree_visible);
         self.map_box.set_visible(self.map_visible);
-        self.editors[1]
-            .widget()
-            .set_visible(self.secondary.is_some());
-        self.pane_frames[1].set_visible(self.secondary.is_some());
-        self.pane_boxes[1].set_visible(self.secondary.is_some());
-        self.results.container.set_visible(self.results.visible);
+        self.results.view.set_visible(self.results.visible);
     }
 
     fn make_menu(&mut self) {
+        let Ok(menu) = cocoa::MenuBar::new() else {
+            self.note("Could not create the macOS menu bar.");
+            return;
+        };
         self.symbol_items.clear();
-        for child in self.menu.children() {
-            self.menu.remove(&child);
+        self.menu_items.clear();
+        self.monitor_item = None;
+        let mut items = Vec::new();
+        self.menu = menu;
+        let app_menu = self.menu.add_submenu("rstpd").ok();
+        if let Some(menu) = &app_menu {
+            menu_item(&mut items, menu, ABOUT, "About rstpd");
+            add_menu_item(
+                &mut items,
+                menu,
+                EDITOR_FONT,
+                "Editor font...",
+                ",",
+                MOD_COMMAND,
+                false,
+            );
+            menu.add_separator();
+            add_menu_item(
+                &mut items,
+                menu,
+                HIDE,
+                "Hide rstpd",
+                "h",
+                MOD_COMMAND,
+                false,
+            );
+            add_menu_item(
+                &mut items,
+                menu,
+                HIDE_OTHERS,
+                "Hide Others",
+                "h",
+                MOD_COMMAND | MOD_OPTION,
+                false,
+            );
+            menu_item(&mut items, menu, SHOW_ALL, "Show All");
+            menu.add_separator();
+            add_menu_item(
+                &mut items,
+                menu,
+                EXIT,
+                "Quit rstpd (keep session)",
+                "q",
+                MOD_COMMAND,
+                false,
+            );
         }
-        let menus: &[(&str, &[(usize, &str)])] = &[
-            (
-                "_File",
-                &[
-                    (NEW, "New    Ctrl+N"),
-                    (OPEN, "Open...    Ctrl+O"),
-                    (SAVE, "Save    Ctrl+S"),
-                    (SAVE_AS, "Save as...    Ctrl+Shift+S"),
-                    (CLOSE, "Close tab    Ctrl+W"),
-                    (TAB_PIN, "Pin / unpin tab"),
-                    (TAB_LEFT, "Move tab left    Ctrl+Shift+PageUp"),
-                    (TAB_RIGHT, "Move tab right    Ctrl+Shift+PageDown"),
-                    (TAB_SPLIT, "Open in split view"),
-                    (TAB_CLONE, "Clone to other pane"),
-                    (0, ""),
-                    (EXIT, "Quit (keep session)"),
-                ],
-            ),
-            (
-                "_Edit",
-                &[
-                    (UNDO, "Undo    Ctrl+Z"),
-                    (REDO, "Redo    Ctrl+Y"),
-                    (0, ""),
-                    (CUT, "Cut    Ctrl+X"),
-                    (COPY, "Copy    Ctrl+C"),
-                    (PASTE, "Paste    Ctrl+V"),
-                    (SELECT_ALL, "Select all    Ctrl+A"),
-                    (0, ""),
-                    (ADD_NEXT, "Add next occurrence    Ctrl+D"),
-                    (SELECT_MATCHES, "Select all occurrences    Ctrl+Shift+L"),
-                    (COMPLETE, "Completion    Ctrl+Space"),
-                    (PARAMETER_HINT, "Function parameters    Ctrl+Shift+Space"),
-                ],
-            ),
-            (
-                "_Search",
-                &[
-                    (FIND, "Find / replace    Ctrl+F / Ctrl+H"),
-                    (FIND_FILES, "Find in files...    Ctrl+Shift+F"),
-                    (FIND_NEXT, "Find next    F3"),
-                    (FIND_PREVIOUS, "Find previous    Shift+F3"),
-                    (REPLACE_ALL, "Replace all"),
-                    (
-                        FIND_ALL_CURRENT,
-                        "Find all in current document    Ctrl+Alt+Enter",
-                    ),
-                    (
-                        FIND_ALL_OPEN,
-                        "Find all in all open documents    Ctrl+Shift+Enter",
-                    ),
-                    (0, ""),
-                    (RESULTS_TOGGLE, "Search results panel    Ctrl+Alt+R"),
-                    (RESULTS_NEXT, "Next search result    F4"),
-                    (RESULTS_PREVIOUS, "Previous search result    Shift+F4"),
-                ],
-            ),
-            (
-                "_View",
-                &[
-                    (SPLIT, "Toggle split view    Ctrl+Alt+Right"),
-                    (MAP, "Document map"),
-                    (WRAP, "Word wrap"),
-                    (ZOOM_RESET, "Reset zoom"),
-                    (EDITOR_FONT, "Editor font..."),
-                    (0, ""),
-                    (THEME_SYSTEM, "Theme: system preference"),
-                    (THEME_LIGHT, "Theme: Adwaita light"),
-                    (THEME_DARK, "Theme: Adwaita dark"),
-                ],
-            ),
-            (
-                "_Tools",
-                &[
-                    (COMPARE, "Compare active tab with next tab"),
-                    (COMPARE_SELECTION, "Compare selected lines in both panes"),
-                    (COMPARE_CLIPBOARD, "Compare with clipboard"),
-                    (COMPARE_SAVED, "Compare with last-saved file"),
-                    (COMPARE_SETTINGS, "Compare options..."),
-                    (DIFF_NEXT, "Next difference    F7"),
-                    (DIFF_PREVIOUS, "Previous difference    Shift+F7"),
-                    (COMPARE_CLEAR, "Clear compare"),
-                    (0, ""),
-                    (JSON_FORMAT, "Format JSON / JSON5    Ctrl+Alt+J"),
-                    (JSON_COMPACT, "Minify JSON / JSON5"),
-                    (JSON_TREE, "Toggle live JSON tree    Ctrl+Alt+T"),
-                    (JSON_REFRESH, "Refresh JSON tree"),
-                ],
-            ),
-        ];
-        for (label, items) in menus {
-            let menu = submenu(&self.menu, label);
-            for (id, label) in *items {
-                menu_item(&menu, *id, label);
-            }
-            if *label == "_View" {
-                let item = gtk::CheckMenuItem::with_label("Automatically reload external changes");
-                item.set_active(self.monitor_files);
-                item.connect_activate(|_| {
-                    if !SYMBOLS_UPDATING.with(Cell::get) {
-                        queue(Event::Command(MONITOR_FILES));
-                    }
-                });
-                menu.append(&item);
-                self.monitor_item = Some(item);
-                let symbols = submenu(&menu, "Show _symbols");
+
+        let file = self.menu.add_submenu("File").ok();
+        if let Some(menu) = &file {
+            add_menu_item(&mut items, menu, NEW, "New", "n", MOD_COMMAND, false);
+            add_menu_item(&mut items, menu, OPEN, "Open...", "o", MOD_COMMAND, false);
+            add_menu_item(&mut items, menu, SAVE, "Save", "s", MOD_COMMAND, false);
+            add_menu_item(
+                &mut items,
+                menu,
+                SAVE_AS,
+                "Save as...",
+                "s",
+                MOD_COMMAND | MOD_SHIFT,
+                false,
+            );
+            add_menu_item(
+                &mut items,
+                menu,
+                CLOSE,
+                "Close tab",
+                "w",
+                MOD_COMMAND,
+                false,
+            );
+            menu.add_separator();
+            menu_item(&mut items, menu, TAB_PIN, "Pin / unpin tab");
+            menu_item(&mut items, menu, TAB_LEFT, "Move tab left");
+            menu_item(&mut items, menu, TAB_RIGHT, "Move tab right");
+            menu_item(&mut items, menu, TAB_SPLIT, "Open in split view");
+            menu_item(&mut items, menu, TAB_CLONE, "Clone to other pane");
+        }
+
+        let edit = self.menu.add_submenu("Edit").ok();
+        if let Some(menu) = &edit {
+            add_menu_item(&mut items, menu, UNDO, "Undo", "z", MOD_COMMAND, false);
+            add_menu_item(
+                &mut items,
+                menu,
+                REDO,
+                "Redo",
+                "z",
+                MOD_COMMAND | MOD_SHIFT,
+                false,
+            );
+            menu.add_separator();
+            add_menu_item(&mut items, menu, CUT, "Cut", "x", MOD_COMMAND, false);
+            add_menu_item(&mut items, menu, COPY, "Copy", "c", MOD_COMMAND, false);
+            add_menu_item(&mut items, menu, PASTE, "Paste", "v", MOD_COMMAND, false);
+            add_menu_item(
+                &mut items,
+                menu,
+                SELECT_ALL,
+                "Select all",
+                "a",
+                MOD_COMMAND,
+                false,
+            );
+            menu.add_separator();
+            add_menu_item(
+                &mut items,
+                menu,
+                ADD_NEXT,
+                "Add next occurrence",
+                "d",
+                MOD_COMMAND,
+                false,
+            );
+            add_menu_item(
+                &mut items,
+                menu,
+                SELECT_MATCHES,
+                "Select all occurrences",
+                "l",
+                MOD_COMMAND | MOD_SHIFT,
+                false,
+            );
+            menu_item(&mut items, menu, COMPLETE, "Completion");
+            menu_item(&mut items, menu, PARAMETER_HINT, "Function parameters");
+            if let Some(cases) = submenu(menu, "Case conversion") {
+                add_menu_item(
+                    &mut items,
+                    &cases,
+                    UPPER,
+                    "UPPERCASE",
+                    "u",
+                    MOD_COMMAND | MOD_SHIFT,
+                    false,
+                );
+                add_menu_item(
+                    &mut items,
+                    &cases,
+                    LOWER,
+                    "lowercase",
+                    "u",
+                    MOD_COMMAND,
+                    false,
+                );
                 for (id, label) in [
-                    (SYMBOL_SPACE, "Show space and tab"),
-                    (SYMBOL_EOL, "Show end of line"),
-                    (SYMBOL_NONPRINTING, "Show non-printing characters"),
-                    (SYMBOL_CONTROLS, "Show control characters & Unicode EOL"),
-                    (SYMBOL_ALL, "Show all characters"),
-                    (0, ""),
-                    (SYMBOL_INDENT, "Show indent guide"),
-                    (SYMBOL_WRAP, "Show wrap symbol"),
-                ] {
-                    if id == 0 {
-                        menu_item(&symbols, 0, "");
-                        continue;
-                    }
-                    let item = gtk::CheckMenuItem::with_label(label);
-                    item.connect_activate(move |_| {
-                        if !SYMBOLS_UPDATING.with(Cell::get) {
-                            queue(Event::Command(id));
-                        }
-                    });
-                    symbols.append(&item);
-                    self.symbol_items.push((id, item));
-                }
-            }
-            if *label == "_Edit" {
-                let cases = submenu(&menu, "Case conversion");
-                for (id, label) in [
-                    (UPPER, "UPPERCASE    Ctrl+Shift+U"),
-                    (LOWER, "lowercase    Ctrl+U"),
                     (TITLE_CASE, "Title Case"),
                     (SENTENCE_CASE, "Sentence case"),
                     (INVERT_CASE, "Invert case"),
                 ] {
-                    menu_item(&cases, id, label);
+                    menu_item(&mut items, &cases, id, label);
                 }
-                let lines = submenu(&menu, "Line operations");
+            }
+            if let Some(lines) = submenu(menu, "Line operations") {
                 for (id, label) in [
                     (DUPLICATE, "Duplicate selection / line"),
                     (DELETE_LINE, "Delete line"),
@@ -1369,76 +1041,280 @@ impl App {
                     (REMOVE_EMPTY_ONLY, "Remove empty lines only"),
                     (JOIN_LINES, "Join lines"),
                 ] {
-                    menu_item(&lines, id, label);
+                    menu_item(&mut items, &lines, id, label);
                 }
             }
         }
-        let language_menu = submenu(&self.menu, "_Language");
-        if let Some(index) = self
-            .languages
-            .iter()
-            .position(|l| l.name == "Plain text" && l.custom.is_none())
-        {
-            menu_item(&language_menu, LANGUAGE_BASE + index, "Plain text");
-        }
-        for group in languages::menu_groups(&self.languages) {
-            let group_menu = submenu(&language_menu, &group.label.replace('&', "_"));
-            for index in group.indices {
-                menu_item(
-                    &group_menu,
-                    LANGUAGE_BASE + index,
-                    &self.languages[index].name,
-                );
-            }
-        }
-        for (id, label) in [
-            (0, ""),
-            (IMPORT_LANGUAGE, "Import user-defined language XML..."),
-            (IMPORT_API, "Import completion API for current language..."),
-            (REMOVE_LANGUAGE, "Remove current user-defined language"),
-        ] {
-            menu_item(&language_menu, id, label);
-        }
-        let encoding_menu = submenu(&self.menu, "E_ncoding");
-        let reopen = gtk::Menu::new();
-        for (group, encodings) in core::encoding_options().chunks(12).enumerate() {
-            let label = format!(
-                "{} - {}",
-                encodings.first().unwrap().label(),
-                encodings.last().unwrap().label()
+
+        let search = self.menu.add_submenu("Search").ok();
+        if let Some(menu) = &search {
+            add_menu_item(
+                &mut items,
+                menu,
+                FIND,
+                "Find / replace",
+                "f",
+                MOD_COMMAND,
+                false,
             );
-            let convert = submenu(&encoding_menu, &format!("Convert: {label}"));
-            let reload = submenu(&reopen, &label);
-            for (offset, encoding) in encodings.iter().enumerate() {
-                menu_item(
-                    &convert,
-                    ENCODING_BASE + group * 12 + offset,
-                    encoding.label(),
-                );
-                menu_item(&reload, REOPEN_BASE + group * 12 + offset, encoding.label());
+            add_menu_item(
+                &mut items,
+                menu,
+                FIND_FILES,
+                "Find in files...",
+                "f",
+                MOD_COMMAND | MOD_SHIFT,
+                false,
+            );
+            menu_item(&mut items, menu, FIND_NEXT, "Find next");
+            menu_item(&mut items, menu, FIND_PREVIOUS, "Find previous");
+            menu_item(&mut items, menu, REPLACE_ALL, "Replace all");
+            add_menu_item(
+                &mut items,
+                menu,
+                FIND_ALL_CURRENT,
+                "Find all in current document",
+                "\r",
+                MOD_COMMAND | MOD_OPTION,
+                false,
+            );
+            add_menu_item(
+                &mut items,
+                menu,
+                FIND_ALL_OPEN,
+                "Find all in all open documents",
+                "\r",
+                MOD_COMMAND | MOD_SHIFT,
+                false,
+            );
+            menu.add_separator();
+            add_menu_item(
+                &mut items,
+                menu,
+                RESULTS_TOGGLE,
+                "Search results panel",
+                "r",
+                MOD_COMMAND | MOD_OPTION,
+                false,
+            );
+            menu_item(&mut items, menu, RESULTS_NEXT, "Next search result");
+            menu_item(&mut items, menu, RESULTS_PREVIOUS, "Previous search result");
+            add_menu_item(
+                &mut items,
+                menu,
+                FIND,
+                "Find and replace...",
+                "f",
+                MOD_COMMAND | MOD_OPTION,
+                false,
+            );
+        }
+
+        let view = self.menu.add_submenu("View").ok();
+        if let Some(menu) = &view {
+            add_menu_item(
+                &mut items,
+                menu,
+                SPLIT,
+                "Toggle split view",
+                "\u{f703}",
+                MOD_COMMAND | MOD_OPTION,
+                false,
+            );
+            menu_item(&mut items, menu, MAP, "Document map");
+            menu_item(&mut items, menu, WRAP, "Word wrap");
+            add_menu_item(
+                &mut items,
+                menu,
+                ZOOM_RESET,
+                "Reset zoom",
+                "0",
+                MOD_COMMAND,
+                false,
+            );
+            menu_item(&mut items, menu, EDITOR_FONT, "Editor font...");
+            menu.add_separator();
+            menu_item(&mut items, menu, THEME_SYSTEM, "Theme: system preference");
+            menu_item(&mut items, menu, THEME_LIGHT, "Theme: macOS light");
+            menu_item(&mut items, menu, THEME_DARK, "Theme: macOS dark");
+            if let Some(index) = add_menu_item(
+                &mut items,
+                menu,
+                MONITOR_FILES,
+                "Automatically reload external changes",
+                "",
+                0,
+                true,
+            ) {
+                items[index].set_checked(self.monitor_files);
+                self.monitor_item = Some(index);
+            }
+            if let Some(symbols) = submenu(menu, "Show symbols") {
+                for (id, label) in [
+                    (SYMBOL_SPACE, "Show space and tab"),
+                    (SYMBOL_EOL, "Show end of line"),
+                    (SYMBOL_NONPRINTING, "Show non-printing characters"),
+                    (SYMBOL_CONTROLS, "Show control characters & Unicode EOL"),
+                    (SYMBOL_ALL, "Show all characters"),
+                    (SYMBOL_INDENT, "Show indent guide"),
+                    (SYMBOL_WRAP, "Show wrap symbol"),
+                ] {
+                    if let Some(index) = add_menu_item(&mut items, &symbols, id, label, "", 0, true)
+                    {
+                        self.symbol_items.push((id, index));
+                    }
+                }
             }
         }
-        menu_item(&encoding_menu, 0, "");
-        let item = gtk::MenuItem::with_label("Reopen using encoding (discard edits)...");
-        item.set_submenu(Some(&reopen));
-        encoding_menu.append(&item);
-        menu_item(&encoding_menu, 0, "");
-        for (id, label) in [
-            (EOL_CRLF, "Line endings: Windows (CRLF)"),
-            (EOL_LF, "Line endings: Unix (LF)"),
-            (EOL_CR, "Line endings: Macintosh (CR)"),
-        ] {
-            menu_item(&encoding_menu, id, label);
+
+        let tools = self.menu.add_submenu("Tools").ok();
+        if let Some(menu) = &tools {
+            menu_item(
+                &mut items,
+                menu,
+                COMPARE,
+                "Compare active tab with next tab",
+            );
+            menu_item(
+                &mut items,
+                menu,
+                COMPARE_SELECTION,
+                "Compare selected lines in both panes",
+            );
+            menu_item(
+                &mut items,
+                menu,
+                COMPARE_CLIPBOARD,
+                "Compare with clipboard",
+            );
+            menu_item(
+                &mut items,
+                menu,
+                COMPARE_SAVED,
+                "Compare with last-saved file",
+            );
+            menu_item(&mut items, menu, COMPARE_SETTINGS, "Compare options...");
+            menu_item(&mut items, menu, DIFF_NEXT, "Next difference");
+            menu_item(&mut items, menu, DIFF_PREVIOUS, "Previous difference");
+            menu_item(&mut items, menu, COMPARE_CLEAR, "Clear compare");
+            menu.add_separator();
+            add_menu_item(
+                &mut items,
+                menu,
+                JSON_FORMAT,
+                "Format JSON / JSON5",
+                "j",
+                MOD_COMMAND | MOD_OPTION,
+                false,
+            );
+            menu_item(&mut items, menu, JSON_COMPACT, "Minify JSON / JSON5");
+            add_menu_item(
+                &mut items,
+                menu,
+                JSON_TREE,
+                "Toggle live JSON tree",
+                "t",
+                MOD_COMMAND | MOD_OPTION,
+                false,
+            );
+            menu_item(&mut items, menu, JSON_REFRESH, "Refresh JSON tree");
         }
-        let help = submenu(&self.menu, "_Help");
-        menu_item(&help, ABOUT, "About / keyboard help");
-        self.menu.show_all();
+
+        let language_menu = self.menu.add_submenu("Language").ok();
+        if let Some(menu) = &language_menu {
+            if let Some(index) = self
+                .languages
+                .iter()
+                .position(|l| l.name == "Plain text" && l.custom.is_none())
+            {
+                menu_item(&mut items, menu, LANGUAGE_BASE + index, "Plain text");
+            }
+            for group in languages::menu_groups(&self.languages) {
+                if let Some(group_menu) = submenu(menu, &group.label.replace('&', "")) {
+                    for index in group.indices {
+                        menu_item(
+                            &mut items,
+                            &group_menu,
+                            LANGUAGE_BASE + index,
+                            &self.languages[index].name,
+                        );
+                    }
+                }
+            }
+            menu.add_separator();
+            menu_item(
+                &mut items,
+                menu,
+                IMPORT_LANGUAGE,
+                "Import user-defined language XML...",
+            );
+            menu_item(
+                &mut items,
+                menu,
+                IMPORT_API,
+                "Import completion API for current language...",
+            );
+            menu_item(
+                &mut items,
+                menu,
+                REMOVE_LANGUAGE,
+                "Remove current user-defined language",
+            );
+        }
+
+        let encoding_menu = self.menu.add_submenu("Encoding").ok();
+        if let Some(menu) = &encoding_menu {
+            let reopen = submenu(menu, "Reopen using encoding (discard edits)...");
+            for (group, encodings) in core::encoding_options().chunks(12).enumerate() {
+                let label = format!(
+                    "{} - {}",
+                    encodings.first().unwrap().label(),
+                    encodings.last().unwrap().label()
+                );
+                if let Some(convert) = submenu(menu, &format!("Convert: {label}")) {
+                    for (offset, encoding) in encodings.iter().enumerate() {
+                        menu_item(
+                            &mut items,
+                            &convert,
+                            ENCODING_BASE + group * 12 + offset,
+                            encoding.label(),
+                        );
+                    }
+                }
+                if let Some(reopen) = &reopen
+                    && let Some(reload) = submenu(reopen, &label)
+                {
+                    for (offset, encoding) in encodings.iter().enumerate() {
+                        menu_item(
+                            &mut items,
+                            &reload,
+                            REOPEN_BASE + group * 12 + offset,
+                            encoding.label(),
+                        );
+                    }
+                }
+            }
+            menu.add_separator();
+            for (id, label) in [
+                (EOL_CRLF, "Line endings: Windows (CRLF)"),
+                (EOL_LF, "Line endings: Unix (LF)"),
+                (EOL_CR, "Line endings: Macintosh (CR)"),
+            ] {
+                menu_item(&mut items, menu, id, label);
+            }
+        }
+
+        let help = self.menu.add_submenu("Help").ok();
+        if let Some(menu) = &help {
+            menu_item(&mut items, menu, ABOUT, "About / keyboard help");
+        }
+        self.menu.install();
+        self.menu_items = items;
         self.update_symbol_checks();
     }
 
     fn update_symbol_checks(&self) {
-        SYMBOLS_UPDATING.with(|flag| flag.set(true));
-        for (id, item) in &self.symbol_items {
+        for (id, index) in &self.symbol_items {
             let checked = match *id {
                 SYMBOL_SPACE => self.show_symbols.whitespace,
                 SYMBOL_EOL => self.show_symbols.eol,
@@ -1449,9 +1325,8 @@ impl App {
                 SYMBOL_WRAP => self.show_symbols.wrap_markers,
                 _ => unreachable!(),
             };
-            item.set_active(checked);
+            self.menu_items[*index].set_checked(checked);
         }
-        SYMBOLS_UPDATING.with(|flag| flag.set(false));
     }
     fn apply_symbols(&self) {
         for editor in &self.editors {
@@ -1464,34 +1339,22 @@ impl App {
         let dark = match self.theme.as_str() {
             "dark" => true,
             "light" => false,
-            _ => self
-                .desktop_settings
-                .as_ref()
-                .map(|s| s.string("color-scheme") == "prefer-dark")
-                .unwrap_or(self.fallback_dark),
+            _ => cocoa::is_dark_system_appearance(),
         };
-        if let Some(settings) = gtk::Settings::default() {
-            settings.set_property("gtk-application-prefer-dark-theme", dark);
-        }
+        self.window.set_appearance(match self.theme.as_str() {
+            "dark" => Appearance::Dark,
+            "light" => Appearance::Light,
+            _ => Appearance::System,
+        });
         self.palette = Palette::new(dark);
-        let context = self.window.style_context();
-        for (name, destination) in [
-            ("theme_base_color", &mut self.palette.background),
-            ("theme_bg_color", &mut self.palette.panel),
-            ("theme_text_color", &mut self.palette.text),
-            ("insensitive_fg_color", &mut self.palette.muted),
-            ("borders", &mut self.palette.border),
-            ("link_color", &mut self.palette.accent),
-            ("theme_selected_bg_color", &mut self.palette.selection),
-        ] {
-            if let Some(color) = context.lookup_color(name) {
-                *destination = editor::rgb(
-                    (color.red() * 255.0).round() as u8,
-                    (color.green() * 255.0).round() as u8,
-                    (color.blue() * 255.0).round() as u8,
-                );
-            }
-        }
+        let native = self.window.resolve_palette(dark);
+        self.palette.background = native.background;
+        self.palette.panel = native.panel;
+        self.palette.text = native.text;
+        self.palette.muted = native.muted;
+        self.palette.border = native.border;
+        self.palette.accent = native.accent;
+        self.palette.selection = native.selection;
         if !self.documents.is_empty() {
             for (pane, index) in [(0, Some(self.primary)), (1, self.secondary)] {
                 if let Some(index) = index {
@@ -1509,23 +1372,7 @@ impl App {
     }
 
     fn choose_editor_font(&self) -> Result<Option<EditorFont>> {
-        let dialog = gtk::FontChooserDialog::new(Some("Editor font"), Some(&self.window));
-        dialog.set_modal(true);
-        dialog.set_level(gtk::FontChooserLevel::FAMILY | gtk::FontChooserLevel::SIZE);
-        dialog.set_font_desc(&editor_font_description(&self.editor_font));
-        let selected = if dialog.run() == gtk::ResponseType::Ok {
-            dialog
-                .font_desc()
-                .ok_or_else(|| {
-                    "Select a font family and a size between 4 and 72 points.".to_owned()
-                })
-                .and_then(|description| editor_font_from_description(&description))
-                .map(Some)
-        } else {
-            Ok(None)
-        };
-        dialog.close();
-        selected
+        Ok(cocoa::font_dialog(Some(&self.window), &self.editor_font))
     }
 
     fn set_editor_font(&mut self, font: EditorFont) {
@@ -1841,131 +1688,41 @@ impl App {
     }
 
     fn update_tabs(&self) {
-        TABS_UPDATING.with(|flag| flag.set(true));
-        if let Some(doc) = self.documents.get(self.index()) {
-            self.tab_current.set(doc.snapshot.id);
-        }
-        for (pane, notebook) in self.tabs.iter().enumerate() {
-            let mut headers = self.tab_pages[pane].borrow_mut();
-            headers.retain(|id, header| {
-                if self.groups[pane].contains(id) {
-                    return true;
-                }
-                if let Some(position) = notebook.page_num(&header.page) {
-                    notebook.remove_page(Some(position));
-                }
-                false
-            });
-            for (position, id) in self.groups[pane].iter().enumerate() {
-                let Some(index) = document_position(&self.documents, *id) else {
-                    continue;
-                };
-                let doc = &self.documents[index];
-                let title = format!(
-                    "{}{}{}",
-                    if doc.snapshot.pinned { "[Pinned] " } else { "" },
-                    doc.snapshot.title,
-                    if doc.snapshot.dirty { " *" } else { "" }
-                );
-                if let Some(header) = headers.get(id) {
-                    header.label.set_text(&title);
-                    header.pinned.set(doc.snapshot.pinned);
-                    if notebook.page_num(&header.page) != Some(position as u32) {
-                        notebook.reorder_child(&header.page, Some(position as u32));
-                    }
-                    continue;
-                }
-                let label = gtk::Label::new(Some(&title));
-                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                label.set_width_chars(20);
-                label.set_max_width_chars(24);
-                let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-                row.pack_start(&label, true, true, 0);
-                let close =
-                    gtk::Button::from_icon_name(Some("window-close-symbolic"), gtk::IconSize::Menu);
-                close.set_relief(gtk::ReliefStyle::None);
-                close.set_can_focus(false);
-                close.set_tooltip_text(Some("Close tab"));
-                let id = doc.snapshot.id;
-                close.connect_clicked(move |_| queue(Event::CloseTab(pane, id)));
-                row.pack_end(&close, false, false, 0);
-                row.show_all();
-                let tab = gtk::EventBox::new();
-                tab.set_visible_window(false);
-                tab.add(&row);
-                let pinned = Rc::new(Cell::new(doc.snapshot.pinned));
-                let header_pinned = pinned.clone();
-                let current = self.tab_current.clone();
-                tab.connect_button_press_event(move |tab, event| {
-                    if event.button() != 3 {
-                        return glib::Propagation::Proceed;
-                    }
-                    let menu = gtk::Menu::new();
-                    menu.set_attach_widget(Some(tab));
-                    menu.connect_selection_done(|menu| unsafe { menu.destroy() });
-                    for (label, action) in [
-                        (if pinned.get() { "Unpin tab" } else { "Pin tab" }, 0),
-                        ("Move tab left", 1),
-                        ("Move tab right", 2),
-                        ("Open in split view", 3),
-                        ("Compare with current view", 4),
-                        ("Clone to other pane", 5),
-                    ] {
-                        let current = current.get();
-                        let item = gtk::MenuItem::with_label(label);
-                        item.set_sensitive(action != 4 || current != id);
-                        item.connect_activate(move |_| {
-                            queue(match action {
-                                0 => Event::PinTab(id),
-                                1 => Event::StepTab(pane, id, true),
-                                2 => Event::StepTab(pane, id, false),
-                                3 => Event::SplitTab(pane, id),
-                                4 => Event::CompareTabs(current, id),
-                                _ => Event::CloneTab(pane, id),
-                            })
-                        });
-                        menu.append(&item);
-                    }
-                    menu.show_all();
-                    menu.popup_at_pointer(Some(event));
-                    glib::Propagation::Stop
-                });
-                tab.show_all();
-                let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-                page.set_widget_name(&id.to_string());
-                notebook.insert_page(&page, Some(&tab), Some(position as u32));
-                notebook.set_tab_reorderable(&page, true);
-                page.show();
-                headers.insert(
-                    id,
-                    TabHeader {
-                        page,
-                        label,
-                        pinned: header_pinned,
-                    },
-                );
-            }
+        let current = self
+            .documents
+            .get(self.index())
+            .map(|doc| doc.snapshot.id)
+            .unwrap_or(0);
+        self.tab_current.set(current);
+        for pane in 0..2 {
             let selected = if pane == 0 {
                 Some(self.primary)
             } else {
                 self.secondary
-            };
-            if let Some(position) = selected
-                .and_then(|index| self.documents.get(index))
-                .and_then(|doc| {
-                    self.groups[pane]
-                        .iter()
-                        .position(|id| *id == doc.snapshot.id)
-                })
-            {
-                notebook.set_current_page(Some(position as u32));
             }
-            notebook.show();
-            notebook.set_scrollable(false);
-            self.tab_width[pane].set(notebook.preferred_width().1.max(1));
-            notebook.set_scrollable(true);
+            .and_then(|index| self.documents.get(index))
+            .map(|doc| doc.snapshot.id);
+            let mut specs = Vec::new();
+            for id in &self.groups[pane] {
+                let Some(index) = document_position(&self.documents, *id) else {
+                    continue;
+                };
+                let doc = &self.documents[index];
+                specs.push(cocoa::TabSpec {
+                    id: *id,
+                    title: format!(
+                        "{}{}{}",
+                        if doc.snapshot.pinned { "[Pinned] " } else { "" },
+                        doc.snapshot.title,
+                        if doc.snapshot.dirty { " *" } else { "" }
+                    ),
+                    pinned: doc.snapshot.pinned,
+                    selected: selected == Some(*id),
+                });
+            }
+            self.tabs[pane].set_tabs(&specs);
+            self.tabs[pane].set_current(current);
         }
-        TABS_UPDATING.with(|flag| flag.set(false));
         if let Some(doc) = self.documents.get(self.index()) {
             self.window.set_title(&format!(
                 "{}{} - rstpd",
@@ -2005,7 +1762,7 @@ impl App {
             self.recovery_error.as_deref().unwrap_or(&self.note)
         );
         self.status.set_text(&text);
-        self.status.set_tooltip_text(Some(&text));
+        self.status.set_tooltip(&text);
     }
 
     fn open_path(&mut self, path: &Path, encoding: Option<&Encoding>) -> Result<()> {
@@ -2075,41 +1832,33 @@ impl App {
     }
 
     fn dialog(&self, save: bool) -> Result<Option<PathBuf>> {
-        let dialog = gtk::FileChooserNative::new(
-            Some(if save { "Save document" } else { "Open file" }),
-            Some(&self.window),
-            if save {
-                gtk::FileChooserAction::Save
-            } else {
-                gtk::FileChooserAction::Open
-            },
-            Some(if save { "_Save" } else { "_Open" }),
-            Some("_Cancel"),
-        );
-        dialog.set_local_only(true);
-        dialog.set_do_overwrite_confirmation(true);
+        let (title, mode) = if save {
+            ("Save document", cocoa::FILE_SAVE)
+        } else {
+            ("Open file", cocoa::FILE_OPEN)
+        };
+        let mut initial_dir = None;
+        let mut initial_name = None;
         if save {
             let doc = &self.documents[self.index()].snapshot;
             if let Some(path) = &doc.path {
-                if let Some(parent) = path.parent() {
-                    dialog.set_current_folder(parent);
-                }
-                if let Some(name) = path.file_name() {
-                    dialog.set_current_name(&name.to_string_lossy());
-                }
+                initial_dir = path
+                    .parent()
+                    .map(|path| path.to_string_lossy().into_owned());
+                initial_name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned());
             } else {
-                dialog.set_current_name(&doc.title);
+                initial_name = Some(doc.title.clone());
             }
         }
-        let response = dialog.run();
-        let path = dialog.filename();
-        dialog.destroy();
-        if response == gtk::ResponseType::Accept {
-            path.map(Some)
-                .ok_or_else(|| "The file chooser did not return a local path.".into())
-        } else {
-            Ok(None)
-        }
+        Ok(cocoa::file_dialog(
+            Some(&self.window),
+            mode,
+            title,
+            initial_dir.as_deref(),
+            initial_name.as_deref(),
+        ))
     }
 
     fn save_to(&mut self, path: &Path, save_as: bool) -> Result<()> {
@@ -2209,19 +1958,15 @@ impl App {
             match message(
                 Some(&self.window),
                 "Save this document before closing its tab?\n\nDiscard removes its edits and recovery copy. Close the app instead to keep every tab without choosing filenames.",
-                gtk::MessageType::Warning,
-                &[
-                    ("_Cancel", gtk::ResponseType::Cancel),
-                    ("_Discard", gtk::ResponseType::No),
-                    ("_Save", gtk::ResponseType::Yes),
-                ],
+                cocoa::ALERT_WARNING,
+                &["Cancel", "Discard", "Save"],
             ) {
-                gtk::ResponseType::Yes => {
+                2 => {
                     if !self.save_document(false)? {
                         return Ok(());
                     }
                 }
-                gtk::ResponseType::No => {}
+                1 => {}
                 _ => return Ok(()),
             }
         }
@@ -2244,8 +1989,8 @@ impl App {
             .is_some_and(|data| data.files.iter().any(|file| file.id == closed.snapshot.id))
         {
             self.results
-                .title
-                .set_text("A result document was closed - rerun Find All to refresh.");
+                .view
+                .set_title("A result document was closed - rerun Find All to refresh.");
         }
         self.primary = if self.primary > index {
             self.primary - 1
@@ -2267,10 +2012,7 @@ impl App {
         self.refresh_views()?;
         self.json_document = None;
         self.json_nodes.clear();
-        self.json_handles.clear();
-        TREE_UPDATING.with(|flag| flag.set(true));
-        self.tree_store.clear();
-        TREE_UPDATING.with(|flag| flag.set(false));
+        self.tree.set_rows(&[], &[], None);
         self.touch();
         self.update_tabs();
         self.update_status();
@@ -2477,8 +2219,8 @@ impl App {
             })
         }) {
             self.results
-                .title
-                .set_text("Document changed - rerun search to refresh its results.");
+                .view
+                .set_title("Document changed - rerun search to refresh its results.");
         }
         if self.json_document == Some(id) {
             self.json_document = None;
@@ -2500,14 +2242,14 @@ impl App {
 
     fn search_settings(&self) -> Result<Search> {
         Search::new(
-            &self.search.query.text(),
-            match self.search.mode.active() {
-                Some(1) => SearchMode::Extended,
-                Some(2) => SearchMode::Regex,
+            &self.search.view.query(),
+            match self.search.view.mode() {
+                1 => SearchMode::Extended,
+                2 => SearchMode::Regex,
                 _ => SearchMode::Literal,
             },
-            self.search.case.is_active(),
-            self.search.word.is_active(),
+            self.search.view.case(),
+            self.search.view.word(),
         )
     }
 
@@ -2518,33 +2260,27 @@ impl App {
         if !selection.is_empty() && selection.len() < 32768 {
             let value = self.editor().range(selection)?;
             if !value.contains(['\r', '\n', '\0']) {
-                self.search.query.set_text(&value);
+                self.search.view.set_query(&value);
             }
         }
         self.layout();
-        self.search.query.grab_focus();
-        self.search.query.select_region(0, -1);
+        self.search.view.focus_query();
+        self.search.view.select_all_query();
         Ok(())
     }
 
     fn choose_search_folder(&self) {
-        let dialog = gtk::FileChooserNative::new(
-            Some("Choose search folder"),
+        let directory = self.search.view.directory();
+        let initial = (!directory.is_empty()).then_some(directory.as_str());
+        if let Some(path) = cocoa::file_dialog(
             Some(&self.window),
-            gtk::FileChooserAction::SelectFolder,
-            Some("_Select"),
-            Some("_Cancel"),
-        );
-        dialog.set_local_only(true);
-        if !self.search.directory.text().is_empty() {
-            dialog.set_current_folder(Path::new(self.search.directory.text().as_str()));
+            cocoa::FILE_FOLDER,
+            "Choose search folder",
+            initial,
+            None,
+        ) {
+            self.search.view.set_directory(&path.to_string_lossy());
         }
-        if dialog.run() == gtk::ResponseType::Accept
-            && let Some(path) = dialog.filename()
-        {
-            self.search.directory.set_text(&path.to_string_lossy());
-        }
-        dialog.destroy();
     }
 
     fn start_find_files(&mut self) -> Result<()> {
@@ -2553,13 +2289,13 @@ impl App {
             self.note("A search is still running. Cancel it before starting another search.");
             return Ok(());
         }
-        let query = self.search.query.text().to_string();
+        let query = self.search.view.query();
         let search = self.search_settings()?;
         let options = FolderOptions {
-            directory: PathBuf::from(self.search.directory.text().as_str()),
-            filters: self.search.filters.text().to_string(),
-            recursive: self.search.recursive.is_active(),
-            hidden: self.search.hidden.is_active(),
+            directory: PathBuf::from(self.search.view.directory()),
+            filters: self.search.view.filters(),
+            recursive: self.search.view.recursive(),
+            hidden: self.search.view.hidden(),
         };
         options.validate()?;
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -2599,10 +2335,10 @@ impl App {
         let selection = editor.selection();
         let key = format!(
             "{}:{:?}:{}:{}",
-            self.search.query.text(),
-            self.search.mode.active(),
-            self.search.case.is_active(),
-            self.search.word.is_active()
+            self.search.view.query(),
+            self.search.view.mode(),
+            self.search.view.case(),
+            self.search.view.word()
         );
         let document = self.documents[self.index()].snapshot.id;
         let range = if previous {
@@ -2643,7 +2379,7 @@ impl App {
         let search = self.search_settings()?;
         let editor = self.editor();
         let text = self.search_text(&editor)?;
-        let replacement = self.search.replace.text();
+        let replacement = self.search.view.replace();
         if all {
             let (out, count) = search.replace_all(&text, &replacement)?;
             if count > 0 {
@@ -2688,8 +2424,7 @@ impl App {
         editor.send(SCI_INDICSETUNDER, search_results::MATCH_INDICATOR, 1);
     }
     fn result_message(&mut self, message: &str) {
-        self.results.title.set_text(message);
-        self.results.title.set_tooltip_text(Some(message));
+        self.results.view.set_title(message);
         self.note(message);
     }
     fn set_results_visible(&mut self, visible: bool) {
@@ -2698,22 +2433,20 @@ impl App {
         self.layout();
         if opening {
             self.content
-                .set_position((self.content.allocated_height() - 240).max(100));
+                .set_results_position((self.content.height() - 240).max(120));
         }
     }
     fn update_result_buttons(&self) {
-        for (command, button) in &self.results.buttons {
-            let enabled = match *command {
-                RESULTS_NEXT | RESULTS_PREVIOUS => !self.results.links.is_empty(),
-                RESULTS_CANCEL => self.results.job.is_some(),
-                _ => true,
-            };
-            button.set_sensitive(enabled);
+        for (command, enabled) in [
+            (RESULTS_NEXT, !self.results.links.is_empty()),
+            (RESULTS_PREVIOUS, !self.results.links.is_empty()),
+            (RESULTS_CANCEL, self.results.job.is_some()),
+        ] {
+            self.results.view.set_button_enabled(command, enabled);
         }
-        for (command, button) in &self.search.buttons {
-            if matches!(*command, FIND_ALL_CURRENT | FIND_ALL_OPEN | FIND_FILES_RUN) {
-                button.set_sensitive(self.results.job.is_none());
-            }
+        let enabled = self.results.job.is_none();
+        for command in [FIND_ALL_CURRENT, FIND_ALL_OPEN, FIND_FILES_RUN] {
+            self.search.view.set_button_enabled(command, enabled);
         }
     }
     fn start_find_all(&mut self, all_open: bool) -> Result<()> {
@@ -2722,14 +2455,14 @@ impl App {
             self.note("Find All is still running. Cancel it before starting another search.");
             return Ok(());
         }
-        if self.search.query.text().is_empty() {
+        if self.search.view.query().is_empty() {
             self.show_search()?;
-            if self.search.query.text().is_empty() {
+            if self.search.view.query().is_empty() {
                 self.note("Enter a search expression, then choose Find All.");
                 return Ok(());
             }
         }
-        let query = self.search.query.text().to_string();
+        let query = self.search.view.query();
         let search = self.search_settings()?;
         let mut bytes = 0usize;
         let mut inputs = Vec::new();
@@ -3012,7 +2745,7 @@ impl App {
         self.compare_leading = [0; 2];
         self.compare_top = [0; 2];
         for (pane, editor) in self.editors.iter().enumerate() {
-            editor.widget().set_margin_top(0);
+            self.pane_frames[pane].set_top_inset(0);
             self.compare_native_row[pane] =
                 editor.send(SCI_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize;
         }
@@ -3051,14 +2784,10 @@ impl App {
             self.compare_top[pane] = gap;
             let margin = gap
                 .saturating_mul(editor.send(SCI_TEXTHEIGHT, 0, 0).max(1) as usize)
-                .min(
-                    self.pane_frames[pane]
-                        .allocated_height()
-                        .saturating_sub(1)
-                        .max(0) as usize,
-                ) as i32;
-            if editor.widget().margin_top() != margin {
-                editor.widget().set_margin_top(margin);
+                .min(self.pane_frames[pane].height().saturating_sub(1).max(0) as usize)
+                as i32;
+            if self.pane_frames[pane].top_inset() != margin {
+                self.pane_frames[pane].set_top_inset(margin);
             }
             let first = row.saturating_sub(self.compare_leading[pane]);
             if editor.send(SCI_GETFIRSTVISIBLELINE, 0, 0) != first as isize {
@@ -3173,11 +2902,8 @@ impl App {
         let left = self.index();
         let doc = &self.documents[left].snapshot;
         let (text, title) = if clipboard {
-            let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
-            let text = clipboard
-                .wait_for_text()
-                .ok_or("The clipboard does not contain text.")?;
-            (text.to_string(), "Clipboard snapshot".to_owned())
+            let text = cocoa::clipboard_text().ok_or("The clipboard does not contain text.")?;
+            (text, "Clipboard snapshot".to_owned())
         } else {
             let path = doc.path.as_ref().ok_or(
                 "Save this document to a file before comparing with its last-saved content.",
@@ -3219,59 +2945,9 @@ impl App {
     }
 
     fn choose_compare_options(&mut self) -> Result<()> {
-        let dialog = gtk::Dialog::with_buttons(
-            Some("Compare options"),
-            Some(&self.window),
-            gtk::DialogFlags::MODAL,
-            &[
-                ("_Cancel", gtk::ResponseType::Cancel),
-                ("_Apply", gtk::ResponseType::Ok),
-            ],
-        );
-        let content = dialog.content_area();
-        content.set_spacing(8);
-        content.set_margin_start(16);
-        content.set_margin_end(16);
-        content.set_margin_top(12);
-        content.set_margin_bottom(12);
-        let mut checks = Vec::new();
-        for (label, value) in [
-            ("Ignore whitespace", self.compare_options.ignore_whitespace),
-            ("Ignore case", self.compare_options.ignore_case),
-            (
-                "Ignore empty lines",
-                self.compare_options.ignore_empty_lines,
-            ),
-            ("Detect moved lines", self.compare_options.detect_moves),
-            (
-                "Align corresponding lines (temporarily disable wrapping)",
-                self.compare_options.align,
-            ),
-        ] {
-            let check = gtk::CheckButton::with_label(label);
-            check.set_active(value);
-            content.pack_start(&check, false, false, 0);
-            checks.push(check);
-        }
-        let label = gtk::Label::new(Some("Ignore regex matches (empty disables):"));
-        label.set_xalign(0.0);
-        content.pack_start(&label, false, false, 0);
-        let regex = gtk::Entry::new();
-        regex.set_text(&self.compare_options.ignore_regex);
-        regex.set_max_length(32768);
-        content.pack_start(&regex, false, false, 0);
-        dialog.show_all();
-        let accepted = dialog.run() == gtk::ResponseType::Ok;
-        let options = CompareOptions {
-            ignore_whitespace: checks[0].is_active(),
-            ignore_case: checks[1].is_active(),
-            ignore_empty_lines: checks[2].is_active(),
-            detect_moves: checks[3].is_active(),
-            align: checks[4].is_active(),
-            ignore_regex: regex.text().to_string(),
-        };
-        dialog.close();
-        if accepted {
+        if let Some(options) =
+            cocoa::compare_options_dialog(Some(&self.window), &self.compare_options)
+        {
             self.set_compare_options(options)?;
         }
         Ok(())
@@ -3522,45 +3198,34 @@ impl App {
                 return Ok(());
             }
         };
-        let mut expanded = HashSet::new();
-        let selected = self
-            .tree
-            .selection()
-            .selected()
-            .and_then(|(model, iter)| model.value(&iter, 1).get::<u32>().ok())
-            .and_then(|index| self.json_nodes.get(index as usize))
+        let selected_old = self.tree.selected();
+        let selected = selected_old
+            .and_then(|index| self.json_nodes.get(index))
             .map(|node| node.pointer.clone());
-        for (node, iter) in self.json_nodes.iter().zip(&self.json_handles) {
-            if let Some(path) = self.tree_store.path(iter)
-                && self.tree.row_expanded(&path)
-            {
-                expanded.insert(node.pointer.clone());
-            }
-        }
-        TREE_UPDATING.with(|flag| flag.set(true));
-        self.tree_store.clear();
-        let mut handles = Vec::with_capacity(nodes.len());
-        for (index, node) in nodes.iter().enumerate() {
-            let iter = self
-                .tree_store
-                .append(node.parent.map(|parent| &handles[parent]));
-            self.tree_store
-                .set(&iter, &[(0, &node.label), (1, &(index as u32))]);
-            handles.push(iter);
-        }
-        for (node, iter) in nodes.iter().zip(&handles) {
-            if let Some(path) = self.tree_store.path(iter)
-                && (node.parent.is_none() || expanded.contains(&node.pointer))
-            {
-                self.tree.expand_row(&path, false);
-            }
-            if selected.as_ref() == Some(&node.pointer) {
-                self.tree.selection().select_iter(iter);
-            }
-        }
-        TREE_UPDATING.with(|flag| flag.set(false));
+        let expanded_pointers: HashSet<String> = self
+            .tree
+            .expanded()
+            .into_iter()
+            .filter_map(|index| self.json_nodes.get(index))
+            .map(|node| node.pointer.clone())
+            .collect();
+        let rows: Vec<cocoa::JsonRow> = nodes
+            .iter()
+            .map(|node| cocoa::JsonRow {
+                parent: node.parent,
+                label: node.label.clone(),
+            })
+            .collect();
+        let expanded: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.parent.is_none() || expanded_pointers.contains(&node.pointer))
+            .map(|(index, _)| index)
+            .collect();
+        let selected =
+            selected.and_then(|pointer| nodes.iter().position(|node| node.pointer == pointer));
+        self.tree.set_rows(&rows, &expanded, selected);
         self.json_nodes = nodes;
-        self.json_handles = handles;
         self.json_document = Some(result.document);
         self.tree.set_sensitive(true);
         self.note("Live JSON tree: select a node to jump to its value.");
@@ -3863,7 +3528,7 @@ impl App {
             FIND => self.show_search()?,
             FIND_FILES => {
                 self.search.folder_visible = true;
-                if self.search.directory.text().is_empty() {
+                if self.search.view.directory().is_empty() {
                     let directory = self.documents[self.index()]
                         .snapshot
                         .path
@@ -3871,7 +3536,7 @@ impl App {
                         .and_then(|path| path.parent().map(Path::to_path_buf))
                         .or_else(|| std::env::current_dir().ok());
                     if let Some(directory) = directory {
-                        self.search.directory.set_text(&directory.to_string_lossy());
+                        self.search.view.set_directory(&directory.to_string_lossy());
                     }
                 }
                 self.show_search()?;
@@ -3958,10 +3623,8 @@ impl App {
                     self.monitor.reset();
                 }
                 self.last_monitor = Instant::now() - Duration::from_secs(1);
-                if let Some(item) = &self.monitor_item {
-                    SYMBOLS_UPDATING.with(|flag| flag.set(true));
-                    item.set_active(self.monitor_files);
-                    SYMBOLS_UPDATING.with(|flag| flag.set(false));
+                if let Some(index) = self.monitor_item {
+                    self.menu_items[index].set_checked(self.monitor_files);
                 }
                 self.touch();
                 self.note(if self.monitor_files {
@@ -4056,16 +3719,19 @@ impl App {
                 self.update_tabs();
                 self.update_status();
             }
+            HIDE => cocoa::hide_app(),
+            HIDE_OTHERS => cocoa::hide_other_apps(),
+            SHOW_ALL => cocoa::show_all_apps(),
             ABOUT => {
                 message(
                     Some(&self.window),
                     concat!(
                         "rstpd ",
                         env!("CARGO_PKG_VERSION"),
-                        "\nNative GTK3 application with statically linked Scintilla + Lexilla.\nStock Adwaita; no plugins, script host or updater.\n\nAlt+drag: rectangular selection\nCtrl+click: multiple carets\nCtrl+D / Ctrl+Shift+L: next / all occurrences\nF6: other pane; Ctrl+Tab: next tab\nCtrl+Space: completion; Ctrl+Shift+Space: function parameters\nCtrl+mouse wheel: zoom\nCtrl+Alt+J: format JSON/JSON5; Ctrl+Alt+T: JSON tree\nF7 / Shift+F7: next / previous difference\n\nCompare, JSON and Markdown refresh after edits.\nLanguage menu: import data-only language/API XML.\nClose the app to preserve all tabs, including unsaved text.\nRecovery is local plaintext in $XDG_STATE_HOME/rstpd-gtk\n(or ~/.local/state/rstpd-gtk), unless --session-dir is supplied.\nFiles: 256 MiB; search/replace: 128 MiB; line and JSON tools: 16 MiB.\n\nIndependent application; not affiliated with Notepad++."
+                        "\nNative macOS AppKit application with statically linked Scintilla Cocoa + Lexilla.\nNo plugins, script host or updater.\n\nOption+drag: rectangular selection\nCmd+click: multiple carets\nCmd+D / Shift+Cmd+L: next / all occurrences\nF6: other pane; Ctrl+Tab: next tab\nCtrl+Space: completion; Ctrl+Shift+Space: function parameters\nCmd+mouse wheel: zoom\nOpt+Cmd+J: format JSON/JSON5; Opt+Cmd+T: JSON tree\nF7 / Shift+F7: next / previous difference\n\nCompare, JSON and Markdown refresh after edits.\nLanguage menu: import data-only language/API XML.\nClose the app to preserve all tabs, including unsaved text.\nRecovery is local plaintext in ~/Library/Application Support/rstpd\nunless --session-dir is supplied.\nFiles: 256 MiB; search/replace: 128 MiB; line and JSON tools: 16 MiB.\n\nIndependent application; not affiliated with Notepad++."
                     ),
-                    gtk::MessageType::Info,
-                    &[("_Close", gtk::ResponseType::Close)],
+                    cocoa::ALERT_INFO,
+                    &["Close"],
                 );
             }
             id if (ENCODING_BASE..ENCODING_BASE + core::encoding_options().len()).contains(&id) => {
@@ -4248,12 +3914,9 @@ impl App {
                 &format!(
                     "Recovery could not be saved: {error}\n\nQuit anyway? {unsaved} tab(s) with unsaved edits will be lost.\nChoose Cancel to stay open and save them with File > Save as."
                 ),
-                gtk::MessageType::Error,
-                &[
-                    ("_Cancel", gtk::ResponseType::Cancel),
-                    ("_Quit anyway", gtk::ResponseType::Yes),
-                ],
-            ) != gtk::ResponseType::Yes
+                cocoa::ALERT_ERROR,
+                &["Cancel", "Quit anyway"],
+            ) != 1
             {
                 return Ok(());
             }
@@ -4263,19 +3926,13 @@ impl App {
         }
         self.exiting = true;
         self.window.hide();
-        unsafe {
-            self.window.destroy();
-        }
-        if gtk::main_level() > 0 {
-            gtk::main_quit();
-        }
+        self.window.destroy();
         Ok(())
     }
 
     fn event(&mut self, event: Event) -> Result<()> {
         match event {
             Event::Launch(request) => {
-                self.window.deiconify();
                 self.window.present();
                 let mut failures = Vec::new();
                 for path in request.language_paths {
@@ -4317,6 +3974,31 @@ impl App {
                 self.transfer_tab(id, clone)?;
             }
             Event::CompareTabs(current, target) => self.compare_tabs(current, target)?,
+            Event::TabMenu(pane, id, action) => {
+                if !self.groups[pane].contains(&id) {
+                    return Ok(());
+                }
+                match action {
+                    cocoa::TAB_PIN => self.pin_tab(id),
+                    cocoa::TAB_MOVE_LEFT | cocoa::TAB_MOVE_RIGHT => {
+                        let previous = action == cocoa::TAB_MOVE_LEFT;
+                        self.focus_pane(pane);
+                        self.event(Event::StepTab(pane, id, previous))?;
+                    }
+                    cocoa::TAB_SPLIT => {
+                        self.focus_pane(pane);
+                        self.split_tab(id)?;
+                    }
+                    cocoa::TAB_COMPARE => {
+                        self.compare_tabs(self.tab_current.get(), id)?;
+                    }
+                    cocoa::TAB_CLONE => {
+                        self.focus_pane(pane);
+                        self.transfer_tab(id, true)?;
+                    }
+                    _ => {}
+                }
+            }
             Event::StepTab(pane, id, previous) => {
                 if let Some(index) = self.groups[pane].iter().position(|entry| *entry == id) {
                     let requested = if previous {
@@ -4385,7 +4067,7 @@ impl App {
             Event::Focus(pane, id) => {
                 if self.pane_ids[pane].get() == id
                     && (pane == 0 || self.secondary.is_some())
-                    && self.editors[pane].widget().has_focus()
+                    && self.editors[pane].has_focus()
                 {
                     self.focus_pane(pane);
                 }
@@ -4400,9 +4082,6 @@ impl App {
                         let zoom = editor.send(SCI_GETZOOM, 0, 0);
                         if self.editors[1 - pane].send(SCI_GETZOOM, 0, 0) != zoom {
                             self.editors[1 - pane].send(SCI_SETZOOM, zoom as usize, 0);
-                            for frame in &self.pane_frames {
-                                frame.queue_resize();
-                            }
                         }
                         let row = if visible == expected as isize {
                             self.compare_row
@@ -4529,21 +4208,14 @@ impl App {
             }
             Event::Uris(text) => {
                 let mut failures = Vec::new();
-                for uri in text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                {
-                    let file = gio::File::for_uri(uri);
-                    match file.path() {
-                        Some(path) => {
+                for dropped in parse_dropped_paths(&text) {
+                    match dropped {
+                        Ok(path) => {
                             if let Err(error) = self.open_path(&path, None) {
                                 failures.push(error);
                             }
                         }
-                        None => {
-                            failures.push(format!("Only local file drops are supported: {uri}"))
-                        }
+                        Err(error) => failures.push(error),
                     }
                 }
                 if let Some(first) = failures.first() {
@@ -4578,65 +4250,112 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        unsafe {
-            self.window.destroy();
-        }
+        self.window.destroy();
     }
 }
 
 #[cfg(test)]
 mod tests;
 
-fn keyboard(event: &gdk::EventKey) -> glib::Propagation {
-    use gdk::keys::constants as key;
-    let state = event.state();
-    let control = state.contains(gdk::ModifierType::CONTROL_MASK);
-    let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-    let alt = state.contains(gdk::ModifierType::MOD1_MASK);
-    let value = event.keyval().to_lower();
-    let command = match (control, shift, alt, value) {
-        (true, false, false, key::n) => Some(NEW),
-        (true, false, false, key::o) => Some(OPEN),
-        (true, false, false, key::s) => Some(SAVE),
-        (true, true, false, key::s) => Some(SAVE_AS),
-        (true, false, false, key::w) => Some(CLOSE),
-        (true, false, false, key::f | key::h) => Some(FIND),
-        (true, true, false, key::f) => Some(FIND_FILES),
-        (true, true, false, key::Page_Up) => Some(TAB_LEFT),
-        (true, true, false, key::Page_Down) => Some(TAB_RIGHT),
-        (true, false, false, key::d) => Some(ADD_NEXT),
-        (true, true, false, key::l) => Some(SELECT_MATCHES),
-        (true, true, false, key::u) => Some(UPPER),
-        (true, false, false, key::u) => Some(LOWER),
-        (true, false, true, key::j) => Some(JSON_FORMAT),
-        (true, false, true, key::t) => Some(JSON_TREE),
-        (true, false, true, key::Right) => Some(SPLIT),
-        (false, false, false, key::F3) => Some(FIND_NEXT),
-        (false, true, false, key::F3) => Some(FIND_PREVIOUS),
-        (false, false, false, key::F4) => Some(RESULTS_NEXT),
-        (false, true, false, key::F4) => Some(RESULTS_PREVIOUS),
-        (true, false, true, key::Return | key::KP_Enter) => Some(FIND_ALL_CURRENT),
-        (true, true, false, key::Return | key::KP_Enter) => Some(FIND_ALL_OPEN),
-        (true, false, true, key::r) => Some(RESULTS_TOGGLE),
-        (false, false, false, key::F7) => Some(DIFF_NEXT),
-        (false, true, false, key::F7) => Some(DIFF_PREVIOUS),
-        (true, false, false, key::space) => Some(COMPLETE),
-        (true, true, false, key::space) => Some(PARAMETER_HINT),
-        _ => None,
-    };
-    let event = if let Some(command) = command {
-        Event::Command(command)
-    } else if control && !alt && matches!(value, key::Tab | key::ISO_Left_Tab) {
-        Event::NextTab(shift)
-    } else if !control && !alt && value == key::F6 {
-        Event::OtherPane
-    } else if !control && !alt && value == key::Escape {
-        Event::Escape
-    } else {
-        return glib::Propagation::Proceed;
-    };
-    queue(event);
-    glib::Propagation::Stop
+thread_local! {
+    static RESULTS_VIEW: Cell<*mut std::ffi::c_void> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+fn results_has_focus() -> bool {
+    RESULTS_VIEW
+        .with(|view| !view.get().is_null() && unsafe { cocoa::is_first_responder(view.get()) })
+}
+
+fn keyboard(event: cocoa::KeyEvent) -> bool {
+    const ESCAPE: u32 = 53;
+    const TAB: u32 = 48;
+    const RETURN: u32 = 36;
+    const KEYPAD_ENTER: u32 = 76;
+    const SPACE: u32 = 49;
+    const PAGE_UP: u32 = 116;
+    const PAGE_DOWN: u32 = 121;
+    const F3: u32 = 99;
+    const F4: u32 = 118;
+    const F6: u32 = 97;
+    const F7: u32 = 98;
+
+    if event.command() {
+        // Standard Cmd shortcuts are handled by native menu key equivalents.
+        return false;
+    }
+    let results = results_has_focus();
+    if results && !event.control() && !event.option() {
+        match event.key_code {
+            RETURN | KEYPAD_ENTER => {
+                queue(Event::Command(RESULTS_ACTIVATE));
+                return true;
+            }
+            ESCAPE => {
+                queue(Event::Command(RESULTS_CLOSE));
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if event.text_input {
+        let special = matches!(
+            event.key_code,
+            ESCAPE | F3 | F4 | F6 | F7 | PAGE_UP | PAGE_DOWN
+        );
+        if !special && (!event.control() || event.key_code != SPACE) {
+            return false;
+        }
+    }
+    if event.control() {
+        match event.key_code {
+            TAB => {
+                queue(Event::NextTab(event.shift()));
+                return true;
+            }
+            PAGE_UP if event.shift() => {
+                queue(Event::Command(TAB_LEFT));
+                return true;
+            }
+            PAGE_DOWN if event.shift() => {
+                queue(Event::Command(TAB_RIGHT));
+                return true;
+            }
+            SPACE => {
+                queue(Event::Command(if event.shift() {
+                    PARAMETER_HINT
+                } else {
+                    COMPLETE
+                }));
+                return true;
+            }
+            _ => {}
+        }
+        return false;
+    }
+    if event.option() {
+        return false;
+    }
+    match event.key_code {
+        F3 => queue(Event::Command(if event.shift() {
+            FIND_PREVIOUS
+        } else {
+            FIND_NEXT
+        })),
+        F4 => queue(Event::Command(if event.shift() {
+            RESULTS_PREVIOUS
+        } else {
+            RESULTS_NEXT
+        })),
+        F6 => queue(Event::OtherPane),
+        F7 => queue(Event::Command(if event.shift() {
+            DIFF_PREVIOUS
+        } else {
+            DIFF_NEXT
+        })),
+        ESCAPE => queue(Event::Escape),
+        _ => return false,
+    }
+    true
 }
 
 pub fn run() -> Result<()> {
@@ -4651,7 +4370,7 @@ pub fn run() -> Result<()> {
             positional = true;
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "rstpd {}\nUsage: rstpd [--session-dir DIR] [--import-language XML] [--completion-api XML] [--] [FILES...]\nNative GTK3/Adwaita editor. Close the app to preserve unsaved tabs.",
+                "rstpd {}\nUsage: rstpd [--session-dir DIR] [--import-language XML] [--completion-api XML] [--] [FILES...]\nNative macOS AppKit editor. Quit the app to preserve unsaved tabs.",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());
@@ -4681,22 +4400,38 @@ pub fn run() -> Result<()> {
             paths.push(PathBuf::from(arg));
         }
     }
-    glib::set_prgname(Some("io.github.Sockolet.rstpd-gtk"));
-    glib::set_application_name("rstpd");
-    gtk::init().map_err(|e| format!("Could not initialize GTK: {e}"))?;
+    cocoa::init(false)?;
+    cocoa::set_open_files_handler(|paths| {
+        if paths.is_empty() {
+            return;
+        }
+        match LaunchRequest::new(paths, vec![], vec![]) {
+            Ok(request) => queue(Event::Launch(request)),
+            Err(error) => queue(Event::Error(error)),
+        }
+    });
     let directory = match session_dir {
         Some(path) => path,
-        None => session::linux_default_directory()?,
+        None => session::macos_default_directory()?,
     };
     let lock = match session::try_lock_directory(&directory)? {
         Some(lock) => lock,
         None => {
-            let request = LaunchRequest::new(paths, language_paths, api_paths)?;
+            let mut forwarded = paths;
+            EVENTS.with(|events| {
+                for event in events.borrow_mut().drain(..) {
+                    if let Event::Launch(request) = event {
+                        forwarded.extend(request.paths);
+                    }
+                }
+            });
+            let request = LaunchRequest::new(forwarded, language_paths, api_paths)?;
             instance::forward(&directory, &request)?;
             return Ok(());
         }
     };
     let mut app = App::new_with_lock(&directory, lock)?;
+    RESULTS_VIEW.with(|view| view.set(app.results.editor.raw_view()));
     for path in language_paths {
         app.import_language(&path)?;
     }
@@ -4711,7 +4446,7 @@ pub fn run() -> Result<()> {
     for path in api_paths {
         app.import_api(&path)?;
     }
-    app.window.show_all();
+    app.window.show();
     app.apply_theme();
     app.layout();
     app.editor().focus();
@@ -4719,58 +4454,51 @@ pub fn run() -> Result<()> {
         message(
             Some(&app.window),
             &warning,
-            gtk::MessageType::Warning,
-            &[("_Close", gtk::ResponseType::Close)],
+            cocoa::ALERT_WARNING,
+            &["Close"],
         );
     }
-    let window = app.window.clone();
     let app = Rc::new(RefCell::new(app));
     let state = app.clone();
     let mut last_tick = Instant::now();
     let mut server = instance::Server::new(&directory)?;
-    let timer = glib::timeout_add_local(Duration::from_millis(16), move || {
+    cocoa::run(16, move || {
         for request in server.poll() {
             queue(match request {
                 Ok(request) => Event::Launch(request),
                 Err(error) => Event::Error(error),
             });
         }
+        let mut exiting = false;
         for _ in 0..512 {
-            let Some(event) = EVENTS.with(|events| events.borrow_mut().pop_front()) else {
+            let event = EVENTS.with(|events| events.borrow_mut().pop_front());
+            let Some(event) = event else {
                 break;
             };
             let result = state.borrow_mut().event(event);
             if let Err(error) = result {
                 eprintln!("rstpd: {error}");
-                message(
-                    Some(&window),
-                    &error,
-                    gtk::MessageType::Error,
-                    &[("_Close", gtk::ResponseType::Close)],
-                );
+                show_error(&error);
             }
             if state.borrow().exiting {
-                return glib::ControlFlow::Break;
+                exiting = true;
+                break;
             }
         }
         if last_tick.elapsed() >= Duration::from_millis(250) {
-            if let Err(error) = state.borrow_mut().tick() {
+            let result = state.borrow_mut().tick();
+            if let Err(error) = result {
                 eprintln!("rstpd: {error}");
-                message(
-                    Some(&window),
-                    &error,
-                    gtk::MessageType::Error,
-                    &[("_Close", gtk::ResponseType::Close)],
-                );
+                show_error(&error);
             }
             last_tick = Instant::now();
         }
-        glib::ControlFlow::Continue
+        if exiting {
+            cocoa::stop();
+        }
     });
-    gtk::main();
     if !app.borrow().exiting {
-        timer.remove();
-        return Err("The GTK event loop stopped before recovery was saved.".into());
+        return Err("The AppKit event loop stopped before recovery was saved.".into());
     }
     Ok(())
 }

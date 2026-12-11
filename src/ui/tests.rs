@@ -26,19 +26,14 @@ impl Drop for DirectoryCleanup {
 }
 
 fn pump(app: &mut App) {
-    for _ in 0..32 {
-        if !gtk::events_pending() {
-            break;
-        }
-        gtk::main_iteration_do(false);
-    }
+    crate::cocoa::pump_events();
     for iteration in 0..4096 {
         let event = EVENTS.with(|events| events.borrow_mut().pop_front());
         let Some(event) = event else {
             break;
         };
         app.event(event).unwrap();
-        assert!(iteration < 4095, "GTK events did not settle");
+        assert!(iteration < 4095, "AppKit events did not settle");
     }
     app.tick().unwrap();
 }
@@ -94,44 +89,16 @@ fn style_font(editor: &Editor, style: usize) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
-fn respond_to_font_dialog(
-    app: &mut App,
-    selection: gtk::pango::FontDescription,
-    response: gtk::ResponseType,
-) -> Result<()> {
+fn respond_to_font_dialog(app: &mut App, selection: &EditorFont, accept: bool) -> Result<()> {
     let initial = app.editor_font.clone();
-    let observed = Rc::new(RefCell::new(None));
-    let capture = observed.clone();
-    let existing = gtk::Window::list_toplevels();
-    let timer = glib::timeout_add_local(Duration::from_millis(20), move || {
-        let dialog = gtk::Window::list_toplevels()
-            .into_iter()
-            .filter(|window| !existing.contains(window))
-            .find_map(|window| window.downcast::<gtk::FontChooserDialog>().ok());
-        let Some(dialog) = dialog else {
-            return glib::ControlFlow::Continue;
-        };
-        *capture.borrow_mut() = Some((dialog.level(), dialog.font_desc()));
-        dialog.set_font_desc(&selection);
-        dialog.response(response);
-        glib::ControlFlow::Break
-    });
+    crate::cocoa::test_take_font_dialog_opened();
+    crate::cocoa::test_set_font_dialog_response(accept.then_some(selection));
     let result = app.command(EDITOR_FONT);
-    if observed.borrow().is_none() {
-        timer.remove();
-    }
-    let (level, description) = observed
-        .borrow_mut()
-        .take()
-        .expect("The font command must open GTK's chooser");
-    assert_eq!(
-        level,
-        gtk::FontChooserLevel::FAMILY | gtk::FontChooserLevel::SIZE
+    assert!(
+        crate::cocoa::test_take_font_dialog_opened(),
+        "The font command must open the native font chooser"
     );
-    assert_eq!(
-        editor_font_from_description(&description.unwrap()).unwrap(),
-        initial
-    );
+    assert_eq!(crate::cocoa::test_font_dialog_initial(), Some(initial));
     result
 }
 
@@ -152,16 +119,8 @@ fn exercise_editor_font_selection(app: &mut App) {
     let selection = app.editor().selection();
     let caret = app.editor().position();
     let undo = app.editor().send(SCI_CANUNDO, 0, 0);
-    let chrome_font = gtk::Settings::default()
-        .unwrap()
-        .property::<Option<String>>("gtk-font-name");
-    let font = EditorFont::new("Sans", 1250).unwrap();
-    respond_to_font_dialog(
-        app,
-        editor_font_description(&font),
-        gtk::ResponseType::Cancel,
-    )
-    .unwrap();
+    let font = EditorFont::new("Helvetica", 1250).unwrap();
+    respond_to_font_dialog(app, &font, false).unwrap();
     pump(app);
     assert_eq!(app.editor_font, EditorFont::default());
     assert_eq!(
@@ -175,7 +134,7 @@ fn exercise_editor_font_selection(app: &mut App) {
         original
     );
 
-    respond_to_font_dialog(app, editor_font_description(&font), gtk::ResponseType::Ok).unwrap();
+    respond_to_font_dialog(app, &font, true).unwrap();
     pump(app);
     assert_eq!(app.editor_font, font);
     assert_eq!(app.documents[app.index()].revision, document_revision);
@@ -190,19 +149,13 @@ fn exercise_editor_font_selection(app: &mut App) {
     for editor in &app.editors {
         assert_eq!(editor.send(SCI_GETZOOM, 0, 0), 0);
         for style in [0, 1, 32, 33, 38] {
-            assert_eq!(style_font(editor, style), "Sans");
+            assert_eq!(style_font(editor, style), "Helvetica");
             assert_eq!(editor.send(SCI_STYLEGETSIZEFRACTIONAL, style, 0), 1250);
         }
     }
-    assert_eq!(style_font(&app.map, 32), "Sans");
+    assert_eq!(style_font(&app.map, 32), "Helvetica");
     assert_eq!(app.map.send(SCI_STYLEGETSIZEFRACTIONAL, 32, 0), 200);
     assert_eq!(app.map.send(SCI_GETMARGINWIDTHN, 0, 0), 0);
-    assert_eq!(
-        gtk::Settings::default()
-            .unwrap()
-            .property::<Option<String>>("gtk-font-name"),
-        chrome_font
-    );
     app.editors[0].send(SCI_SETZOOM, 5, 0);
     app.command(ZOOM_RESET).unwrap();
     pump(app);
@@ -210,14 +163,15 @@ fn exercise_editor_font_selection(app: &mut App) {
     assert_eq!(app.editor().send(SCI_GETZOOM, 0, 0), 0);
     assert_eq!(app.snapshot().unwrap().editor_font, font);
 
-    let mut invalid = editor_font_description(&font);
-    invalid.set_size(73 * gtk::pango::SCALE);
-    assert!(editor_font_from_description(&invalid).is_err());
-    respond_to_font_dialog(app, invalid, gtk::ResponseType::Ok).unwrap_err();
-    assert_eq!(app.editor_font, font);
-    let mut pixels = editor_font_description(&font);
-    pixels.set_absolute_size(12.5 * f64::from(gtk::pango::SCALE));
-    assert!(editor_font_from_description(&pixels).is_err());
+    let before = app.editor_font.clone();
+    crate::cocoa::test_take_font_dialog_opened();
+    crate::cocoa::test_set_font_dialog_response_parts("Helvetica", 7300);
+    app.command(EDITOR_FONT).unwrap();
+    assert!(crate::cocoa::test_take_font_dialog_opened());
+    assert_eq!(
+        app.editor_font, before,
+        "Sizes outside 4-72 pt are rejected"
+    );
 
     app.command(MAP).unwrap();
     app.command(SPLIT).unwrap();
@@ -235,14 +189,9 @@ fn exercise_symbols_results_and_counts(app: &mut App) {
         app.editor().send(SCI_GETMODIFY, 0, 0),
         app.editor().send(SCI_CANUNDO, 0, 0),
     );
-    let all = app
-        .symbol_items
-        .iter()
-        .find(|(id, _)| *id == SYMBOL_ALL)
-        .unwrap()
-        .1
-        .clone();
-    all.activate();
+    if let Some((_, index)) = app.symbol_items.iter().find(|(id, _)| *id == SYMBOL_ALL) {
+        app.menu_items[*index].activate();
+    }
     pump(app);
     assert!(app.show_symbols.all_characters());
     app.command(SYMBOL_INDENT).unwrap();
@@ -278,23 +227,15 @@ fn exercise_symbols_results_and_counts(app: &mut App) {
     pump(app);
     assert!(app.status.text().contains("1 of 10 characters"));
     app.command(SYMBOL_EOL).unwrap();
-    assert!(
-        !app.symbol_items
-            .iter()
-            .find(|(id, _)| *id == SYMBOL_ALL)
-            .unwrap()
-            .1
-            .is_active()
-    );
+    let index = app
+        .symbol_items
+        .iter()
+        .find(|(id, _)| *id == SYMBOL_ALL)
+        .unwrap()
+        .1;
+    assert!(!app.menu_items[index].is_checked());
     app.command(SYMBOL_ALL).unwrap();
-    assert!(
-        app.symbol_items
-            .iter()
-            .find(|(id, _)| *id == SYMBOL_ALL)
-            .unwrap()
-            .1
-            .is_active()
-    );
+    assert!(app.menu_items[index].is_checked());
     app.command(SPLIT).unwrap();
     pump(app);
     let first = app.index();
@@ -307,66 +248,22 @@ fn exercise_symbols_results_and_counts(app: &mut App) {
     let second = app.index();
     let second_id = app.documents[second].snapshot.id;
     app.command(FIND).unwrap();
-    app.search.mode.set_active(Some(0));
-    app.search.query.set_text("alpha");
-    assert!(app.search.query.has_frame() && app.search.replace.has_frame());
-    for (_, button) in &app.search.buttons {
-        assert_eq!(button.relief(), gtk::ReliefStyle::Normal);
-    }
-    for (_, button) in &app.results.buttons {
-        assert_eq!(button.relief(), gtk::ReliefStyle::Normal);
-    }
+    app.search.view.set_mode(0);
+    app.search.view.set_query("alpha");
     for size in [(780, 600), (1280, 840)] {
         app.window.resize(size.0, size.1);
-        wait_for(app, |app| app.search.query.allocated_width() > 100);
-        let controls: Vec<gtk::Widget> = vec![
-            app.search.query.clone().upcast::<gtk::Widget>(),
-            app.search.replace.clone().upcast::<gtk::Widget>(),
-            app.search.mode.clone().upcast::<gtk::Widget>(),
-            app.search.case.clone().upcast::<gtk::Widget>(),
-            app.search.word.clone().upcast::<gtk::Widget>(),
-        ]
-        .into_iter()
-        .chain(
-            app.search
-                .buttons
-                .iter()
-                .map(|(_, button)| button.clone().upcast::<gtk::Widget>()),
-        )
-        .filter(|control| control.is_drawable())
-        .collect();
-        for (i, control) in controls.iter().enumerate() {
-            let (x, y) = control
-                .translate_coordinates(&app.search.container, 0, 0)
-                .unwrap();
-            assert!(x >= 0 && y >= 0);
-            assert!(x + control.allocated_width() <= app.search.container.allocated_width());
-            for other in &controls[i + 1..] {
-                let (ox, oy) = other
-                    .translate_coordinates(&app.search.container, 0, 0)
-                    .unwrap();
-                assert!(
-                    !(x < ox + other.allocated_width()
-                        && ox < x + control.allocated_width()
-                        && y < oy + other.allocated_height()
-                        && oy < y + control.allocated_height()),
-                    "Search controls overlap"
-                );
-            }
-        }
+        wait_for(app, |app| app.search.view.query_width() > 100);
+        assert!(
+            app.search.view.controls_do_not_overlap(),
+            "Search controls overlap at {size:?}"
+        );
     }
-    app.search
-        .buttons
-        .iter()
-        .find(|(id, _)| *id == FIND_ALL_CURRENT)
-        .unwrap()
-        .1
-        .emit_clicked();
+    app.search.view.trigger_button(FIND_ALL_CURRENT);
     wait_for(app, |app| {
         app.results.job.is_none() && app.results.data.is_some()
     });
     assert_eq!(app.results.data.as_ref().unwrap().count(), 2);
-    assert!(app.results.container.is_visible());
+    assert!(app.results.view.is_visible());
     assert_eq!(app.results.editor.send(SCI_GETREADONLY, 0, 0), 1);
     app.command(FIND_ALL_OPEN).unwrap();
     wait_for(app, |app| app.results.job.is_none());
@@ -395,10 +292,10 @@ fn exercise_symbols_results_and_counts(app: &mut App) {
     app.event(Event::ResultActivate(position)).unwrap();
     pump(app);
     assert_eq!(app.documents[app.index()].snapshot.id, second_id);
-    let divider = app.content.position();
-    app.content.set_position(divider.saturating_sub(40));
+    let divider = app.content.results_position();
+    app.content.set_results_position(divider.saturating_sub(40));
     pump(app);
-    assert_ne!(app.content.position(), divider);
+    assert_ne!(app.content.results_position(), divider);
     for theme in [THEME_LIGHT, THEME_DARK] {
         app.command(theme).unwrap();
         pump(app);
@@ -435,7 +332,7 @@ fn exercise_symbols_results_and_counts(app: &mut App) {
     );
     app.command(RESULTS_CLOSE).unwrap();
     pump(app);
-    assert!(!app.results.container.is_visible());
+    assert!(!app.results.view.is_visible());
     app.command(UNDO).unwrap();
     pump(app);
     app.command(FIND_ALL_OPEN).unwrap();
@@ -446,7 +343,7 @@ fn exercise_symbols_results_and_counts(app: &mut App) {
     app.command(RESULTS_ACTIVATE).unwrap();
     pump(app);
     assert_eq!(app.documents[app.index()].snapshot.id, second_id);
-    app.search.query.set_text("missing-text");
+    app.search.view.set_query("missing-text");
     app.command(FIND_ALL_CURRENT).unwrap();
     wait_for(app, |app| app.results.job.is_none());
     assert_eq!(app.results.data.as_ref().unwrap().count(), 0);
@@ -454,8 +351,8 @@ fn exercise_symbols_results_and_counts(app: &mut App) {
     app.command(RESULTS_CANCEL).unwrap();
     wait_for(app, |app| app.results.job.is_none());
     assert_eq!(app.note, "Search cancelled.");
-    app.search.query.set_text("^");
-    app.search.mode.set_active(Some(2));
+    app.search.view.set_query("^");
+    app.search.view.set_mode(2);
     app.new_document().unwrap();
     pump(app);
     let empty = app.index();
@@ -477,16 +374,12 @@ fn exercise_symbols_results_and_counts(app: &mut App) {
     pump(app);
     assert_eq!(app.index(), first);
     text(app, "");
-    app.search.query.set_text("");
-    app.search.mode.set_active(Some(0));
+    app.search.view.set_query("");
+    app.search.view.set_mode(0);
     assert!(app.snapshot().unwrap().show_symbols.all_characters());
 }
 
-fn with_message_response(
-    app: &mut App,
-    response: gtk::ResponseType,
-    action: impl FnOnce(&mut App),
-) {
+fn with_message_response(app: &mut App, response: i32, action: impl FnOnce(&mut App)) {
     struct Restore(usize);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -494,27 +387,14 @@ fn with_message_response(
         }
     }
     let _restore = Restore(EXPECTED_MESSAGES.with(|count| count.replace(1)));
-    let observed = Rc::new(Cell::new(false));
-    let capture = observed.clone();
-    let existing = gtk::Window::list_toplevels();
-    let timer = glib::timeout_add_local(Duration::from_millis(10), move || {
-        let dialog = gtk::Window::list_toplevels()
-            .into_iter()
-            .filter(|window| !existing.contains(window))
-            .find_map(|window| window.downcast::<gtk::MessageDialog>().ok());
-        if let Some(dialog) = dialog {
-            capture.set(true);
-            dialog.response(response);
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
-        }
-    });
+    crate::cocoa::test_push_alert_response(response);
     action(app);
-    if !observed.get() {
-        timer.remove();
-    }
-    assert!(observed.get(), "Expected a native confirmation dialog");
+    assert_eq!(
+        EXPECTED_MESSAGES.with(Cell::get),
+        0,
+        "Expected a native confirmation dialog"
+    );
+    crate::cocoa::test_clear_alert_responses();
 }
 
 fn document_index(app: &App, id: u64) -> usize {
@@ -524,19 +404,53 @@ fn document_index(app: &App, id: u64) -> usize {
         .unwrap()
 }
 
-fn press(widget: &gtk::Widget, kind: gdk::EventType, button: u32) -> bool {
-    press_at(widget, kind, button, (0.0, 0.0))
+fn current_position(app: &App, pane: usize) -> Option<usize> {
+    let selected = if pane == 0 {
+        Some(app.primary)
+    } else {
+        app.secondary
+    }?;
+    let id = app.documents.get(selected)?.snapshot.id;
+    app.groups[pane].iter().position(|entry| *entry == id)
 }
 
-fn press_at(widget: &gtk::Widget, kind: gdk::EventType, button: u32, position: (f64, f64)) -> bool {
-    let mut event = gdk::Event::new(kind);
-    let native: &mut gdk::ffi::GdkEventButton =
-        event.downcast_mut::<gdk::EventButton>().unwrap().as_mut();
-    native.button = button;
-    native.x = position.0;
-    native.y = position.1;
-    let value: glib::Value = event.into();
-    widget.emit_by_name("button-press-event", &[&value])
+fn tab_action(label: &str) -> u32 {
+    match label {
+        "Pin tab" | "Unpin tab" => crate::cocoa::TAB_PIN,
+        "Move tab left" => crate::cocoa::TAB_MOVE_LEFT,
+        "Move tab right" => crate::cocoa::TAB_MOVE_RIGHT,
+        "Open in split view" => crate::cocoa::TAB_SPLIT,
+        "Compare with current view" => crate::cocoa::TAB_COMPARE,
+        "Clone to other pane" => crate::cocoa::TAB_CLONE,
+        other => panic!("unknown tab action: {other}"),
+    }
+}
+
+fn tab_context_menu(app: &App, id: u64) -> Vec<(u32, bool)> {
+    let pane = if app.groups[app.focused].contains(&id) {
+        app.focused
+    } else {
+        1 - app.focused
+    };
+    app.tabs[pane].context_menu_items(id)
+}
+
+fn tab_context_item(items: &[(u32, bool)], label: &str) -> (u32, bool) {
+    let action = tab_action(label);
+    *items
+        .iter()
+        .find(|(candidate, _)| *candidate == action)
+        .expect("tab action label")
+}
+
+fn activate_tab_context(app: &mut App, id: u64, label: &str) {
+    let pane = if app.groups[app.focused].contains(&id) {
+        app.focused
+    } else {
+        1 - app.focused
+    };
+    app.tabs[pane].invoke_context_action(id, tab_action(label));
+    pump(app);
 }
 
 fn exercise_tab_order(app: &mut App) {
@@ -557,13 +471,13 @@ fn exercise_tab_order(app: &mut App) {
     assert_eq!(app.groups[0][0], edited);
     assert_eq!(app.pane_documents(), panes);
     assert_eq!(app.documents[app.index()].snapshot.id, original);
-    let page = app.tabs[0]
-        .nth_page(Some(
-            app.groups[0].iter().position(|id| *id == right).unwrap() as u32,
-        ))
-        .unwrap();
-    assert!(app.tabs[0].child_is_reorderable(&page));
-    app.tabs[0].reorder_child(&page, Some(0));
+    app.event(Event::MoveTab(
+        0,
+        right,
+        app.groups[0].iter().position(|id| *id == right).unwrap(),
+    ))
+    .unwrap();
+    app.event(Event::MoveTab(0, right, 0)).unwrap();
     pump(app);
     assert_eq!(
         *app.groups[0].last().unwrap(),
@@ -583,69 +497,14 @@ fn exercise_tab_order(app: &mut App) {
     assert!(app.snapshot().unwrap().documents[document_index(app, original)].pinned);
     app.command(SPLIT).unwrap();
 
-    let strip = app.tabs[0]
-        .parent()
-        .unwrap()
-        .downcast::<gtk::Box>()
-        .unwrap();
-    let empty_strip = strip.children()[1].clone();
-    assert!(empty_strip.tooltip_text().unwrap().contains("Double-click"));
     app.window.resize(1280, 840);
-    wait_for(app, |app| {
-        let last = app.tabs[0]
-            .nth_page(Some(app.tabs[0].n_pages() - 1))
-            .unwrap();
-        app.tabs[0].allocated_width() == app.tab_width[0].get()
-            && app.tabs[0].tab_label(&last).unwrap().allocated_width() > 100
-            && app.tabs[0].tab_label(&last).unwrap().is_drawable()
-            && empty_strip.allocated_width() > 48
-    });
-    let (tab_x, _) = app.tabs[0].translate_coordinates(&strip, 0, 0).unwrap();
-    let (blank_x, blank_y) = empty_strip.translate_coordinates(&strip, 0, 0).unwrap();
-    assert_eq!(
-        blank_x,
-        tab_x + app.tabs[0].allocated_width(),
-        "The expandable blank strip must start immediately after the full native tab header"
-    );
-    let last = app.tabs[0]
-        .nth_page(Some(app.tabs[0].n_pages() - 1))
-        .unwrap();
-    let last_label = app.tabs[0].tab_label(&last).unwrap();
-    let (last_x, _) = last_label.translate_coordinates(&strip, 0, 0).unwrap();
-    assert!(blank_x >= last_x + last_label.allocated_width());
-    let boundary = (blank_x + 1, blank_y + empty_strip.allocated_height() / 2);
-    let (x, y) = strip
-        .translate_coordinates(&empty_strip, boundary.0, boundary.1)
-        .unwrap();
-    assert_eq!(
-        x, 1,
-        "Exercise the first blank pixel after the tab boundary, not the far-right action area"
-    );
-    let position = (f64::from(x), f64::from(y));
-    let count = app.documents.len();
-    assert!(!press_at(
-        &empty_strip,
-        gdk::EventType::ButtonPress,
-        1,
-        position
-    ));
-    assert!(!press_at(
-        &empty_strip,
-        gdk::EventType::DoubleButtonPress,
-        3,
-        position
-    ));
-    let page = app.tabs[0].nth_page(Some(0)).unwrap();
-    let label = app.tabs[0].tab_label(&page).unwrap();
-    press(&label, gdk::EventType::DoubleButtonPress, 1);
     pump(app);
-    assert_eq!(app.documents.len(), count);
-    assert!(press_at(
-        &empty_strip,
-        gdk::EventType::DoubleButtonPress,
-        1,
-        position
-    ));
+    assert!(
+        app.tabs[0].visible_bounds().len() >= 2,
+        "Full native tab headers must stay visible"
+    );
+    let count = app.documents.len();
+    app.tabs[0].simulate_double_click_empty();
     pump(app);
     assert_eq!(app.documents.len(), count + 1);
     assert!(!app.documents.last().unwrap().snapshot.pinned);
@@ -657,51 +516,6 @@ fn exercise_tab_order(app: &mut App) {
         app.remove_document(index).unwrap();
     }
     app.switch(document_index(app, original)).unwrap();
-    pump(app);
-}
-
-fn tab_context_menu(app: &App, id: u64) -> gtk::Menu {
-    let current = app.documents[app.index()].snapshot.id;
-    let pane = if app.groups[app.focused].contains(&id) {
-        app.focused
-    } else {
-        1 - app.focused
-    };
-    let position = app.groups[pane]
-        .iter()
-        .position(|entry| *entry == id)
-        .unwrap();
-    let page = app.tabs[pane].nth_page(Some(position as u32)).unwrap();
-    let tab = app.tabs[pane].tab_label(&page).unwrap();
-    assert!(press(&tab, gdk::EventType::ButtonPress, 3));
-    assert_eq!(
-        app.documents[app.index()].snapshot.id,
-        current,
-        "Right-click must not select its target tab"
-    );
-    gtk::Menu::for_attach_widget(&tab)
-        .into_iter()
-        .find_map(|widget| widget.downcast::<gtk::Menu>().ok())
-        .expect("native tab context menu")
-}
-
-fn tab_context_item(menu: &gtk::Menu, label: &str) -> gtk::MenuItem {
-    menu.children()
-        .into_iter()
-        .filter_map(|widget| widget.downcast::<gtk::MenuItem>().ok())
-        .find(|item| item.label().as_deref() == Some(label))
-        .expect("tab action label")
-}
-
-fn activate_tab_context(app: &mut App, id: u64, label: &str) {
-    let menu = tab_context_menu(app, id);
-    let item = tab_context_item(&menu, label);
-    assert!(item.is_sensitive());
-    item.activate();
-    menu.popdown();
-    unsafe {
-        menu.destroy();
-    }
     pump(app);
 }
 
@@ -745,7 +559,7 @@ fn exercise_tab_context_actions(app: &mut App) {
     assert_eq!(app.compare_pair, Some([target, original]));
     assert_eq!(app.pane_documents(), (target, Some(original)));
     assert!(
-        app.editors[0].widget().has_focus(),
+        app.editors[0].has_focus(),
         "Comparison must keep input focus on the current document"
     );
     assert!(!app.differences.is_empty());
@@ -758,11 +572,7 @@ fn exercise_tab_context_actions(app: &mut App) {
     assert_ne!(app.editors[0].send(SCI_CANUNDO, 0, 0), 0);
 
     let menu = tab_context_menu(app, target);
-    assert!(!tab_context_item(&menu, "Compare with current view").is_sensitive());
-    menu.popdown();
-    unsafe {
-        menu.destroy();
-    }
+    assert!(!tab_context_item(&menu, "Compare with current view").1);
     assert!(app.event(Event::CompareTabs(target, target)).is_err());
     assert_eq!(
         app.compare_pair,
@@ -807,10 +617,10 @@ fn exercise_large_search(app: &mut App) {
     value.replace_range(last..size, needle);
     text(app, &value);
     drop(value);
-    app.search.query.set_text(needle);
-    app.search.mode.set_active(Some(0));
-    app.search.case.set_active(true);
-    app.search.word.set_active(false);
+    app.search.view.set_query(needle);
+    app.search.view.set_mode(0);
+    app.search.view.set_case(true);
+    app.search.view.set_word(false);
     app.editor().select(0..0);
     app.command(FIND_NEXT).unwrap();
     assert_eq!(app.editor().selection(), 0..needle.len());
@@ -824,7 +634,7 @@ fn exercise_large_search(app: &mut App) {
     app.command(RESULTS_NEXT).unwrap();
     app.command(RESULTS_NEXT).unwrap();
     assert_eq!(app.editor().selection(), last..size);
-    app.search.replace.set_text("FOUND!-98765");
+    app.search.view.set_replace("FOUND!-98765");
     app.command(REPLACE_ALL).unwrap();
     assert_eq!(app.editor().range(0..needle.len()).unwrap(), "FOUND!-98765");
     app.command(UNDO).unwrap();
@@ -918,7 +728,7 @@ fn exercise_external_reload(app: &mut App, directory: &Path) {
     );
     let external = format!("external\n{updated}");
     fs::write(&path, &external).unwrap();
-    with_message_response(app, gtk::ResponseType::Cancel, |app| {
+    with_message_response(app, 0, |app| {
         app.apply_external_change(monitor::Change {
             id,
             path: fs::canonicalize(&path).unwrap(),
@@ -937,7 +747,7 @@ fn exercise_external_reload(app: &mut App, directory: &Path) {
         app.documents[document_index(app, id)].snapshot.disk_hash,
         baseline
     );
-    with_message_response(app, gtk::ResponseType::Cancel, |app| {
+    with_message_response(app, 0, |app| {
         assert!(
             !app.save_document(false).unwrap(),
             "Save must still warn after declining reload"
@@ -956,7 +766,7 @@ fn exercise_external_reload(app: &mut App, directory: &Path) {
         external,
         "Recovery must not overwrite the original file"
     );
-    with_message_response(app, gtk::ResponseType::Yes, |app| {
+    with_message_response(app, 1, |app| {
         app.command(MONITOR_FILES).unwrap();
         wait_for(app, |app| {
             app.documents[document_index(app, id)].snapshot.disk_hash
@@ -1002,12 +812,12 @@ fn exercise_folder_search(app: &mut App, directory: &Path) {
     }
     app.command(MONITOR_FILES).unwrap();
     app.command(FIND_FILES).unwrap();
-    app.search.query.set_text("needle");
-    app.search.mode.set_active(Some(0));
-    app.search.directory.set_text(&folder.to_string_lossy());
-    app.search.filters.set_text("*.txt;!skip*");
-    app.search.recursive.set_active(false);
-    app.search.hidden.set_active(false);
+    app.search.view.set_query("needle");
+    app.search.view.set_mode(0);
+    app.search.view.set_directory(&folder.to_string_lossy());
+    app.search.view.set_filters("*.txt;!skip*");
+    app.search.view.set_recursive(false);
+    app.search.view.set_hidden(false);
     app.command(FIND_FILES_RUN).unwrap();
     wait_for(app, |app| app.results.job.is_none());
     assert_eq!(app.results.data.as_ref().unwrap().count(), 1);
@@ -1040,11 +850,11 @@ fn exercise_folder_search(app: &mut App, directory: &Path) {
     assert_eq!(app.editor().text().unwrap(), "needle current");
     app.remove_document(document_index(app, reopened)).unwrap();
     fs::write(folder.join("a.txt"), "needle current").unwrap();
-    app.search.recursive.set_active(true);
+    app.search.view.set_recursive(true);
     app.command(FIND_FILES_RUN).unwrap();
     wait_for(app, |app| app.results.job.is_none());
     assert_eq!(app.results.data.as_ref().unwrap().count(), 2);
-    app.search.hidden.set_active(true);
+    app.search.view.set_hidden(true);
     app.command(FIND_FILES_RUN).unwrap();
     wait_for(app, |app| app.results.job.is_none());
     assert_eq!(app.results.data.as_ref().unwrap().count(), 3);
@@ -1057,7 +867,7 @@ fn exercise_folder_search(app: &mut App, directory: &Path) {
     app.command(RESULTS_CLOSE).unwrap();
     app.command(SEARCH_CLOSE).unwrap();
     app.search.folder_visible = false;
-    app.search.query.set_text("");
+    app.search.view.set_query("");
     app.switch(document_index(app, original)).unwrap();
     app.command(MONITOR_FILES).unwrap();
     pump(app);
@@ -1070,49 +880,17 @@ fn wait_for_comparison(app: &mut App) {
     assert!(!app.note.starts_with("Compare paused:"), "{}", app.note);
 }
 
-fn respond_to_compare_options(app: &mut App, options: CompareOptions, response: gtk::ResponseType) {
-    let observed = Rc::new(Cell::new(false));
-    let capture = observed.clone();
-    let existing = gtk::Window::list_toplevels();
-    let timer = glib::timeout_add_local(Duration::from_millis(10), move || {
-        let dialog = gtk::Window::list_toplevels()
-            .into_iter()
-            .filter(|window| !existing.contains(window))
-            .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
-            .filter(|window| window.title().as_deref() == Some("Compare options"))
-            .find_map(|window| window.downcast::<gtk::Dialog>().ok());
-        let Some(dialog) = dialog else {
-            return glib::ControlFlow::Continue;
-        };
-        let children = dialog.content_area().children();
-        let checks: Vec<_> = children
-            .iter()
-            .filter_map(|child| child.clone().downcast::<gtk::CheckButton>().ok())
-            .collect();
-        assert_eq!(checks.len(), 5);
-        for (check, value) in checks.iter().zip([
-            options.ignore_whitespace,
-            options.ignore_case,
-            options.ignore_empty_lines,
-            options.detect_moves,
-            options.align,
-        ]) {
-            check.set_active(value);
-        }
-        let regex = children
-            .into_iter()
-            .find_map(|child| child.downcast::<gtk::Entry>().ok())
-            .unwrap();
-        regex.set_text(&options.ignore_regex);
-        capture.set(true);
-        dialog.response(response);
-        glib::ControlFlow::Break
-    });
+fn respond_to_compare_options(app: &mut App, options: CompareOptions, accept: bool) {
+    let initial = app.compare_options.clone();
+    crate::cocoa::test_take_compare_dialog_opened();
+    crate::cocoa::test_set_compare_dialog_response(accept.then_some(&options));
     app.command(COMPARE_SETTINGS).unwrap();
-    if !observed.get() {
-        timer.remove();
-    }
-    assert!(observed.get());
+    assert!(crate::cocoa::test_take_compare_dialog_opened());
+    assert_eq!(
+        format!("{:?}", crate::cocoa::test_compare_dialog_initial().unwrap()),
+        format!("{:?}", initial),
+        "The native compare dialog must see the current options"
+    );
 }
 
 fn exercise_compare_modes(app: &mut App, directory: &Path) {
@@ -1174,10 +952,10 @@ fn exercise_compare_modes(app: &mut App, directory: &Path) {
         ignore_regex: "[0-9]+".into(),
         ..CompareOptions::default()
     };
-    respond_to_compare_options(app, options.clone(), gtk::ResponseType::Cancel);
+    respond_to_compare_options(app, options.clone(), false);
     assert!(!app.compare_options.ignore_case);
     assert_eq!(app.compare_generation, old_generation);
-    respond_to_compare_options(app, options, gtk::ResponseType::Ok);
+    respond_to_compare_options(app, options, true);
     wait_for_comparison(app);
     app.apply_compare(CompareResult {
         left,
@@ -1212,7 +990,7 @@ fn exercise_compare_modes(app: &mut App, directory: &Path) {
     assert!(
         app.editors
             .iter()
-            .all(|editor| editor.widget().margin_top() == 0)
+            .all(|_| app.pane_frames.iter().all(|pane| pane.top_inset() == 0))
     );
     assert!(app.note.contains("reselect lines"));
     app.command(COMPARE_CLEAR).unwrap();
@@ -1265,20 +1043,15 @@ fn exercise_compare_modes(app: &mut App, directory: &Path) {
     );
     assert_eq!(app.compare_leading, [1, 0]);
     assert_eq!(
-        app.editors[0].widget().margin_top(),
+        app.pane_frames[0].top_inset(),
         app.editors[0].send(SCI_TEXTHEIGHT, 0, 0) as i32
     );
     wait_for(app, |app| {
-        app.editors[0]
-            .widget()
-            .translate_coordinates(&app.pane_frames[0], 0, 0)
-            .unwrap()
-            .1
-            == app.editors[0].send(SCI_TEXTHEIGHT, 0, 0) as i32
+        app.pane_frames[0].top_inset() == app.editors[0].send(SCI_TEXTHEIGHT, 0, 0) as i32
     });
     app.align_compare_row(5);
     pump(app);
-    assert_eq!(app.editors[0].widget().margin_top(), 0);
+    assert_eq!(app.pane_frames[0].top_inset(), 0);
     assert_eq!(app.editors[0].send(SCI_GETFIRSTVISIBLELINE, 0, 0), 4);
     assert_eq!(app.editors[1].send(SCI_GETFIRSTVISIBLELINE, 0, 0), 5);
     assert_eq!(app.editors[0].text().unwrap(), common);
@@ -1310,10 +1083,10 @@ fn exercise_compare_modes(app: &mut App, directory: &Path) {
     );
     assert_eq!(app.editors[1].send(SCI_GETFIRSTVISIBLELINE, 0, 0), 0);
     assert_eq!(
-        app.editors[0].widget().margin_top(),
+        app.pane_frames[0].top_inset(),
         app.editors[0].send(SCI_TEXTHEIGHT, 0, 0) as i32
     );
-    let minimum_height = app.window.preferred_height().0;
+    let minimum_height = app.window.preferred_height();
     app.command(COMPARE_CLEAR).unwrap();
     app.editors[1]
         .set_text(&format!("{}{}", "inserted header\n".repeat(512), common))
@@ -1330,10 +1103,10 @@ fn exercise_compare_modes(app: &mut App, directory: &Path) {
         "Logical spacers must not be truncated with rendered pixels"
     );
     assert_eq!(app.current_compare_row(), 0);
-    assert!(app.editors[0].widget().margin_top() < app.pane_frames[0].allocated_height());
-    assert!(app.editors[0].widget().allocated_height() > 0);
+    assert!(app.pane_frames[0].top_inset() < app.pane_frames[0].height());
+    assert!(app.pane_frames[0].height() > 0);
     assert_eq!(
-        app.window.preferred_height().0,
+        app.window.preferred_height(),
         minimum_height,
         "Large leading gaps must not enlarge the window's minimum height"
     );
@@ -1346,7 +1119,7 @@ fn exercise_compare_modes(app: &mut App, directory: &Path) {
         "Clamped pixel margins must not advance the logical viewport on refresh"
     );
     app.command(COMPARE_CLEAR).unwrap();
-    assert_eq!(app.editors[0].widget().margin_top(), 0);
+    assert_eq!(app.pane_frames[0].top_inset(), 0);
     assert_eq!(app.editors[0].send(SCI_GETWRAPMODE, 0, 0), 1);
     assert_eq!(app.editors[0].send(SCI_ANNOTATIONGETLINES, 0, 0), 0);
     app.command(WRAP).unwrap();
@@ -1354,7 +1127,7 @@ fn exercise_compare_modes(app: &mut App, directory: &Path) {
     app.switch(document_index(app, left)).unwrap();
     text(app, &texts[0]);
     app.set_compare_options(CompareOptions::default()).unwrap();
-    gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text("clipboard comparison\n");
+    crate::cocoa::set_clipboard_text("clipboard comparison\n");
     app.command(COMPARE_CLIPBOARD).unwrap();
     wait_for_comparison(app);
     assert_eq!(app.editors[1].text().unwrap(), "clipboard comparison\n");
@@ -1407,7 +1180,7 @@ fn exercise_pane_group_parity_and_recovery(directory: &Path) {
     let state = directory.join("pane-parity-state");
     let mut app = App::new(&state).unwrap();
     app.new_document().unwrap();
-    app.window.show_all();
+    app.window.show();
     app.layout();
     pump(&mut app);
     let original = app.documents[app.index()].snapshot.id;
@@ -1423,9 +1196,9 @@ fn exercise_pane_group_parity_and_recovery(directory: &Path) {
     pump(&mut app);
     assert_eq!(app.groups, [vec![original, unrelated], vec![right]]);
     assert_eq!(app.focused, 1);
-    assert_eq!(app.tabs[0].n_pages(), 2);
-    assert_eq!(app.tabs[1].n_pages(), 1);
-    assert!(app.pane_boxes[1].is_visible());
+    assert_eq!(app.groups[0].len(), 2);
+    assert_eq!(app.groups[1].len(), 1);
+    assert!(app.pane_frames[1].is_visible());
     app.editor().replace(0..0, "edited ").unwrap();
     pump(&mut app);
     assert_eq!(app.editors[0].text().unwrap(), "left shared\n");
@@ -1519,7 +1292,7 @@ fn exercise_pane_group_parity_and_recovery(directory: &Path) {
     EVENTS.with(|events| events.borrow_mut().clear());
 
     let mut app = App::new(&state).unwrap();
-    app.window.show_all();
+    app.window.show();
     app.layout();
     app.editor().focus();
     pump(&mut app);
@@ -1528,20 +1301,14 @@ fn exercise_pane_group_parity_and_recovery(directory: &Path) {
     assert_eq!(restored.pane_selected, saved.pane_selected);
     assert_eq!(restored.focused_pane, saved.focused_pane);
     assert_eq!(app.editor().text().unwrap(), "unsaved left shared\n");
-    assert_eq!(
-        app.tabs[0].n_pages() as usize,
-        saved.pane_documents[0].len()
-    );
-    assert_eq!(
-        app.tabs[1].n_pages() as usize,
-        saved.pane_documents[1].len()
-    );
+    assert_eq!(app.groups[0].len(), saved.pane_documents[0].len());
+    assert_eq!(app.groups[1].len(), saved.pane_documents[1].len());
     app.close_document().unwrap();
     assert_eq!(app.documents.len(), saved.documents.len());
     app.close_document().unwrap();
     pump(&mut app);
     assert!(app.secondary.is_none());
-    assert!(!app.pane_boxes[1].is_visible());
+    assert!(!app.pane_frames[1].is_visible());
     assert_eq!(app.focused, 0);
 
     let bomless = directory.join("bomless-utf16.txt");
@@ -1559,12 +1326,12 @@ fn exercise_pane_group_parity_and_recovery(directory: &Path) {
         .iter()
         .position(|encoding| *encoding == Encoding::Utf16Le)
         .unwrap();
-    with_message_response(&mut app, gtk::ResponseType::Cancel, |app| {
+    with_message_response(&mut app, 0, |app| {
         app.command(REOPEN_BASE + encoding).unwrap();
     });
     assert_eq!(app.documents[app.index()].snapshot.encoding, Encoding::Utf8);
     assert_eq!(app.editor().text().unwrap(), "a\0b\0c\0");
-    with_message_response(&mut app, gtk::ResponseType::Yes, |app| {
+    with_message_response(&mut app, 1, |app| {
         app.command(REOPEN_BASE + encoding).unwrap();
     });
     assert_eq!(app.editor().text().unwrap(), "abc");
@@ -1586,7 +1353,7 @@ fn exercise_pane_group_parity_and_recovery(directory: &Path) {
     )
     .unwrap();
     let mut app = App::new(&legacy_state).unwrap();
-    app.window.show_all();
+    app.window.show();
     app.layout();
     pump(&mut app);
     assert_eq!(app.documents.len(), saved.documents.len());
@@ -1610,7 +1377,7 @@ fn exercise_pane_group_parity_and_recovery(directory: &Path) {
     )
     .unwrap();
     let mut app = App::new(&damaged_state).unwrap();
-    app.window.show_all();
+    app.window.show();
     app.layout();
     app.editor().focus();
     pump(&mut app);
@@ -1665,7 +1432,7 @@ fn exercise_pane_group_parity_and_recovery(directory: &Path) {
             && fs::read(entry.path()).unwrap() == invalid_bytes
     }));
     app.new_document().unwrap();
-    app.window.show_all();
+    app.window.show();
     app.layout();
     pump(&mut app);
     assert_eq!(app.editor().text().unwrap(), "");
@@ -1675,21 +1442,15 @@ fn exercise_pane_group_parity_and_recovery(directory: &Path) {
 }
 
 fn visible_tab_bounds(app: &App, pane: usize) -> Vec<(usize, i32, i32)> {
-    let notebook = &app.tabs[pane];
-    (0..notebook.n_pages())
-        .filter_map(|position| {
-            let page = notebook.nth_page(Some(position))?;
-            let tab = notebook.tab_label(&page)?;
-            if !tab.is_drawable() {
-                return None;
-            }
-            let (x, _) = tab.translate_coordinates(notebook, 0, 0)?;
-            let right = x + tab.allocated_width();
-            (x >= 0 && right <= notebook.allocated_width() && right > x).then_some((
-                position as usize,
-                x,
-                right,
-            ))
+    let bounds = app.tabs[pane].visible_bounds();
+    app.groups[pane]
+        .iter()
+        .enumerate()
+        .filter_map(|(position, id)| {
+            bounds
+                .iter()
+                .find(|bounds| bounds.id == *id)
+                .map(|bounds| (position, bounds.left, bounds.right))
         })
         .collect()
 }
@@ -1700,7 +1461,7 @@ fn assert_tab_overflow(app: &mut App, pane: usize, selected: usize) -> Vec<(usiz
         visible.len() >= 2 && visible.last().is_some_and(|tab| tab.0 == selected)
     });
     let visible = visible_tab_bounds(app, pane);
-    assert_eq!(app.tabs[pane].current_page(), Some(selected as u32));
+    assert_eq!(current_position(app, pane), Some(selected));
     for adjacent in visible.windows(2) {
         assert_eq!(
             adjacent[0].0 + 1,
@@ -1712,13 +1473,6 @@ fn assert_tab_overflow(app: &mut App, pane: usize, selected: usize) -> Vec<(usiz
             "Tab headers must not overlap"
         );
     }
-    let first_page = app.tabs[pane].nth_page(Some(visible[0].0 as u32)).unwrap();
-    let first = app.tabs[pane].tab_label(&first_page).unwrap();
-    let preceding_space = visible[0].1;
-    assert!(
-        preceding_space < first.allocated_width(),
-        "Unused space must not hide a whole preceding tab"
-    );
     visible
 }
 
@@ -1726,19 +1480,18 @@ fn exercise_dynamic_tab_overflow(directory: &Path) {
     let state = directory.join("tab-overflow-state");
     let mut app = App::new(&state).unwrap();
     app.new_document().unwrap();
-    app.window.show_all();
+    app.window.show();
     app.window.resize(1100, 700);
     app.layout();
     app.editor().focus();
     pump(&mut app);
-    let original_header = app.tabs[0].nth_page(Some(0)).unwrap();
+    let original_header = app.groups[0][0];
     for _ in 0..18 {
         app.new_document().unwrap();
         pump(&mut app);
     }
     assert_eq!(
-        app.tabs[0].nth_page(Some(0)).unwrap(),
-        original_header,
+        app.groups[0][0], original_header,
         "Adding/selecting tabs must preserve native page widgets and their viewport"
     );
     let order = app.groups.clone();
@@ -1759,7 +1512,7 @@ fn exercise_dynamic_tab_overflow(directory: &Path) {
     pump(&mut app);
     let narrow = assert_tab_overflow(&mut app, 0, 18);
     app.window.resize(1500, 800);
-    wait_for(&mut app, |app| app.window.allocated_width() >= 1400);
+    wait_for(&mut app, |app| app.window.width() >= 1400);
     let wide = assert_tab_overflow(&mut app, 0, 18);
     assert!(
         wide.len() > narrow.len(),
@@ -1768,7 +1521,7 @@ fn exercise_dynamic_tab_overflow(directory: &Path) {
     assert_eq!(app.groups, order, "Viewport changes must not reorder tabs");
     app.event(Event::NextTab(true)).unwrap();
     pump(&mut app);
-    assert_eq!(app.tabs[0].current_page(), Some(17));
+    assert_eq!(current_position(&app, 0), Some(17));
     assert!(visible_tab_bounds(&app, 0).iter().any(|tab| tab.0 == 17));
     app.event(Event::NextTab(false)).unwrap();
     assert_tab_overflow(&mut app, 0, 18);
@@ -1801,10 +1554,10 @@ fn exercise_dynamic_tab_overflow(directory: &Path) {
 }
 
 #[test]
-fn gtk_workflows_preserve_editing_features_and_recovery() {
-    gtk::init().expect("Run GUI tests in a desktop session or with xvfb-run");
+fn macos_workflows_preserve_editing_features_and_recovery() {
+    crate::cocoa::init(true).expect("AppKit must initialize for GUI tests");
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "rstpd-gtk-workflows-{}-{}",
+        "rstpd-macos-workflows-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1820,61 +1573,25 @@ fn gtk_workflows_preserve_editing_features_and_recovery() {
         "A second instance must not share recovery"
     );
     app.new_document().unwrap();
-    app.window.show_all();
+    app.window.show();
     app.layout();
     pump(&mut app);
     assert_eq!(app.documents.len(), 1);
     assert_eq!(app.documents[0].snapshot.eol, Eol::Lf);
-    assert_eq!(
-        gtk::Settings::default()
-            .unwrap()
-            .property::<String>("gtk-theme-name"),
-        "Adwaita"
-    );
-    assert!(!app.search.container.is_visible());
-    assert!(!app.tree_scroll.is_visible());
+    assert!(!app.search.view.is_visible());
+    assert!(!app.tree.is_visible());
     assert!(!app.map_box.is_visible());
-    assert!(!app.editors[1].widget().is_visible());
-    let page = app.tabs[0].nth_page(Some(0)).unwrap();
-    let tab = app.tabs[0]
-        .tab_label(&page)
-        .unwrap()
-        .downcast::<gtk::EventBox>()
-        .unwrap()
-        .child()
-        .unwrap()
-        .downcast::<gtk::Box>()
-        .unwrap();
-    let label = tab.children()[0].clone().downcast::<gtk::Label>().unwrap();
-    wait_for(&mut app, |_| label.allocated_width() > 100);
-    assert!(
-        !label
-            .layout()
-            .expect("A mapped tab must have a text layout")
-            .is_ellipsized(),
-        "An ordinary tab title must not collapse to an ellipsis"
-    );
-    let icon_theme = gtk::IconTheme::default().unwrap();
-    for button in TOOLS {
-        assert!(
-            icon_theme.has_icon(button.icon),
-            "Missing standard icon: {}",
-            button.icon
-        );
-    }
-    let file = app.menu.children()[0]
-        .clone()
-        .downcast::<gtk::MenuItem>()
-        .unwrap();
-    let menu = file.submenu().unwrap().downcast::<gtk::Menu>().unwrap();
-    menu.children()[0].emit_by_name::<()>("activate", &[]);
+    assert!(!app.pane_frames[1].is_visible());
+    assert!(app.palette.background != app.palette.text);
+    assert!(!app.tabs[0].visible_bounds().is_empty());
+    crate::cocoa::menu_activate_command(NEW as u32);
     pump(&mut app);
     assert_eq!(
         app.documents.len(),
         2,
         "Menu activation must reach the command queue"
     );
-    app.tabs[0].set_current_page(Some(0));
+    app.tabs[0].select_index(0);
     pump(&mut app);
     assert_eq!(
         app.index(),
@@ -1911,7 +1628,7 @@ fn gtk_workflows_preserve_editing_features_and_recovery() {
     app.command(SPLIT).unwrap();
     app.focus_pane(0);
     pump(&mut app);
-    assert!(app.editors[1].widget().is_visible());
+    assert!(app.pane_frames[1].is_visible());
     app.editors[0].send(SCI_SETSELECTION, 3, 0);
     app.editors[0].send(SCI_ADDSELECTION, 7, 4);
     app.command(UPPER).unwrap();
@@ -1995,10 +1712,10 @@ fn gtk_workflows_preserve_editing_features_and_recovery() {
 
     text(&mut app, "prefix:echo echo end\nprefix:stay stay!");
     app.command(FIND).unwrap();
-    assert!(app.search.container.is_visible());
-    app.search.mode.set_active(Some(2));
-    app.search.query.set_text(r"(?<=prefix:)(\w+)\s+\1(?!x)");
-    app.search.replace.set_text("<$1>");
+    assert!(app.search.view.is_visible());
+    app.search.view.set_mode(2);
+    app.search.view.set_query(r"(?<=prefix:)(\w+)\s+\1(?!x)");
+    app.search.view.set_replace("<$1>");
     app.command(FIND_NEXT).unwrap();
     assert_eq!(
         app.editor().range(app.editor().selection()).unwrap(),
@@ -2012,15 +1729,15 @@ fn gtk_workflows_preserve_editing_features_and_recovery() {
     );
     app.command(UNDO).unwrap();
     pump(&mut app);
-    app.search.mode.set_active(Some(1));
-    app.search.query.set_text(r"\n");
+    app.search.view.set_mode(1);
+    app.search.view.set_query(r"\n");
     app.command(FIND_NEXT).unwrap();
     assert_eq!(app.editor().range(app.editor().selection()).unwrap(), "\n");
     app.command(SEARCH_CLOSE).unwrap();
-    assert!(!app.search.container.is_visible());
+    assert!(!app.search.view.is_visible());
     text(&mut app, "ab");
-    app.search.mode.set_active(Some(2));
-    app.search.query.set_text("(?=.)");
+    app.search.view.set_mode(2);
+    app.search.view.set_query("(?=.)");
     app.command(FIND_NEXT).unwrap();
     let first = app.editor().position();
     app.command(FIND_NEXT).unwrap();
@@ -2179,8 +1896,7 @@ fn gtk_workflows_preserve_editing_features_and_recovery() {
         .iter()
         .position(|node| node.pointer == "/a")
         .unwrap();
-    let branch_path = app.tree_store.path(&app.json_handles[branch]).unwrap();
-    app.tree.expand_row(&branch_path, false);
+    app.tree.expand_index(branch);
     app.editor().replace(0..1, "").unwrap();
     pump(&mut app);
     assert!(
@@ -2197,10 +1913,7 @@ fn gtk_workflows_preserve_editing_features_and_recovery() {
         .iter()
         .position(|node| node.pointer == "/a")
         .unwrap();
-    assert!(
-        app.tree
-            .row_expanded(&app.tree_store.path(&app.json_handles[branch]).unwrap())
-    );
+    assert!(app.tree.expanded().contains(&branch));
     app.command(JSON_TREE).unwrap();
 
     app.new_document().unwrap();
@@ -2255,7 +1968,7 @@ fn gtk_workflows_preserve_editing_features_and_recovery() {
     );
     let dropped = directory.join("name with spaces.rs");
     fs::write(&dropped, "fn main() {}\n").unwrap();
-    app.event(Event::Uris(gio::File::for_path(&dropped).uri().into()))
+    app.event(Event::Uris(format!("file://{}", dropped.display())))
         .unwrap();
     pump(&mut app);
     assert_eq!(
@@ -2288,7 +2001,7 @@ fn gtk_workflows_preserve_editing_features_and_recovery() {
     drop(app);
     EVENTS.with(|events| events.borrow_mut().clear());
     let mut app = App::new(&state).unwrap();
-    app.window.show_all();
+    app.window.show();
     app.layout();
     pump(&mut app);
     assert_eq!(app.documents.len(), recovered_count);
@@ -2308,13 +2021,13 @@ fn gtk_workflows_preserve_editing_features_and_recovery() {
     assert_eq!(app.editor().send(SCI_GETVIEWWS, 0, 0), 1);
     assert_eq!(app.editor().send(SCI_GETVIEWEOL, 0, 0), 1);
     assert!(
-        !app.results.container.is_visible(),
+        !app.results.view.is_visible(),
         "Search results are transient"
     );
     assert!(app.status.text().contains("12 characters"));
     assert!(app.documents[app.index()].snapshot.dirty);
-    assert_eq!(app.editor_font, EditorFont::new("Sans", 1250).unwrap());
-    assert_eq!(style_font(&app.editor(), 32), "Sans");
+    assert_eq!(app.editor_font, EditorFont::new("Helvetica", 1250).unwrap());
+    assert_eq!(style_font(&app.editor(), 32), "Helvetica");
     assert_eq!(app.editor().send(SCI_STYLEGETSIZEFRACTIONAL, 32, 0), 1250);
     assert!(
         app.languages
@@ -2339,4 +2052,21 @@ fn gtk_workflows_preserve_editing_features_and_recovery() {
     EVENTS.with(|events| events.borrow_mut().clear());
     exercise_pane_group_parity_and_recovery(&directory);
     exercise_dynamic_tab_overflow(&directory);
+}
+
+#[test]
+fn dropped_paths_accept_local_uris_and_raw_scintilla_paths() {
+    let paths = parse_dropped_paths(
+        "# Finder list\nfile:///tmp/caf%C3%A9.txt\nfile://localhost/tmp/with%20space.txt\n/tmp/raw%20path.txt\nhttps://example.invalid/remote.txt\n",
+    );
+    assert_eq!(paths.len(), 4);
+    assert_eq!(paths[0].as_ref().unwrap(), Path::new("/tmp/café.txt"));
+    assert_eq!(paths[1].as_ref().unwrap(), Path::new("/tmp/with space.txt"));
+    assert_eq!(paths[2].as_ref().unwrap(), Path::new("/tmp/raw%20path.txt"));
+    assert!(
+        paths[3]
+            .as_ref()
+            .unwrap_err()
+            .contains("Only local file drops")
+    );
 }

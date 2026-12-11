@@ -1,3 +1,4 @@
+pub mod cocoa;
 pub mod comparison;
 pub mod completion;
 pub mod core;

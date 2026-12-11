@@ -65,7 +65,9 @@ impl EditorFont {
 impl Default for EditorFont {
     fn default() -> Self {
         Self {
-            family: if cfg!(windows) {
+            family: if cfg!(target_os = "macos") {
+                "Menlo"
+            } else if cfg!(windows) {
                 "Consolas"
             } else {
                 "Monospace"
@@ -1340,6 +1342,14 @@ pub fn format_json(text: &str, compact: bool, eol: Eol) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn default_editor_font_uses_macos_menlo() {
+        let font = EditorFont::default();
+        assert_eq!(font.family(), "Menlo");
+        assert_eq!(font.size_hundredths(), 1100);
+    }
 
     #[test]
     fn editor_font_is_validated_and_round_trips_fractional_points() {

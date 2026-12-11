@@ -62,7 +62,7 @@ fn wait_for(process: &mut Process, mut ready: impl FnMut() -> bool) {
 #[test]
 fn cli_crash_recovery_keeps_unsaved_text_and_does_not_replace_it_with_disk_changes() {
     let root = std::env::temp_dir().join(format!(
-        "rstpd-gtk-process-{}-{}",
+        "rstpd-mac-process-{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -72,17 +72,18 @@ fn cli_crash_recovery_keeps_unsaved_text_and_does_not_replace_it_with_disk_chang
     fs::create_dir(&root).unwrap();
     let _cleanup = DirectoryCleanup(root.clone());
     let log = root.join("stderr.log");
-    let fresh_state = root.join("fresh");
+    let fresh_home = root.join("home");
+    fs::create_dir(&fresh_home).unwrap();
     let mut process = Process(
         Command::new(env!("CARGO_BIN_EXE_rstpd"))
-            .env("XDG_STATE_HOME", &fresh_state)
+            .env("HOME", &fresh_home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
     );
-    let fresh_recovery = fresh_state.join("rstpd-gtk/session.json");
+    let fresh_recovery = fresh_home.join("Library/Application Support/rstpd/session.json");
     wait_for(&mut process, || fresh_recovery.exists());
     process.0.kill().unwrap();
     process.0.wait().unwrap();

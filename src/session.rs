@@ -1,7 +1,7 @@
 use crate::core::{EditorFont, Encoding, Eol, MAX_DOCUMENT_BYTES, Result};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -13,36 +13,28 @@ use std::{
 pub const SESSION_VERSION: u32 = 2;
 pub const MAX_RECOVERY_BYTES: usize = 512 * 1024 * 1024;
 
-/// Uses an absolute XDG state root, or an absolute HOME when XDG is unset/relative.
-#[cfg(target_os = "linux")]
-pub fn linux_default_directory() -> Result<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME");
+/// Uses an absolute HOME and stores recovery under macOS Application Support.
+#[cfg(target_os = "macos")]
+pub fn macos_default_directory() -> Result<PathBuf> {
     let home = std::env::var_os("HOME");
-    linux_directory_from_paths(
-        state.as_deref().map(Path::new),
-        home.as_deref().map(Path::new),
-    )
+    macos_directory_from_home(home.as_deref().map(Path::new))
 }
 
-#[cfg(target_os = "linux")]
-fn linux_directory_from_paths(state: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
-    if let Some(state) = state.filter(|path| path.is_absolute()) {
-        return Ok(state.join("rstpd-gtk"));
-    }
-    // XDG requires relative (including empty) values to be ignored.
+#[cfg(target_os = "macos")]
+fn macos_directory_from_home(home: Option<&Path>) -> Result<PathBuf> {
     let home = home
         .filter(|path| path.is_absolute())
-        .ok_or("Recovery requires an absolute XDG_STATE_HOME or HOME directory.")?;
-    Ok(home.join(".local/state/rstpd-gtk"))
+        .ok_or("Recovery requires an absolute HOME directory.")?;
+    Ok(home.join("Library/Application Support/rstpd"))
 }
 
 /// Keeps the advisory lock until dropped. The stable lock file is never unlinked.
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
 pub struct SessionLock {
     _file: fs::File,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
 fn create_private_directories(directory: &Path) -> Result<()> {
     match fs::metadata(directory) {
         Ok(metadata) if metadata.is_dir() => return Ok(()),
@@ -96,13 +88,17 @@ fn create_private_directories(directory: &Path) -> Result<()> {
 
 /// Creates missing directories as 0700 without chmod'ing existing ancestors, then
 /// takes a nonblocking exclusive lock. Keep the returned guard for the whole session.
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
 pub fn lock_directory(directory: &Path) -> Result<SessionLock> {
-    try_lock_directory(directory)?
-        .ok_or_else(|| format!("Could not lock {}: Another rstpd-gtk session is already using this recovery directory.", directory.display()))
+    try_lock_directory(directory)?.ok_or_else(|| {
+        format!(
+            "Could not lock {}: Another rstpd session is already using this recovery directory.",
+            directory.display()
+        )
+    })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
 pub fn try_lock_directory(directory: &Path) -> Result<Option<SessionLock>> {
     let operation = || -> Result<Option<SessionLock>> {
         create_private_directories(directory)?;
@@ -117,7 +113,7 @@ pub fn try_lock_directory(directory: &Path) -> Result<Option<SessionLock>> {
             return Err("Recovery directory must not be writable by other users.".into());
         }
         let parent = fs::File::open(directory).map_err(|error| error.to_string())?;
-        if !same_linux_file(
+        if !same_unix_file(
             &metadata,
             &parent.metadata().map_err(|error| error.to_string())?,
         ) {
@@ -146,7 +142,7 @@ pub fn try_lock_directory(directory: &Path) -> Result<Option<SessionLock>> {
                     .write(true)
                     .open(&path)
                     .map_err(|error| error.to_string())?;
-                if !same_linux_file(
+                if !same_unix_file(
                     &before,
                     &file.metadata().map_err(|error| error.to_string())?,
                 ) {
@@ -170,9 +166,7 @@ pub fn try_lock_directory(directory: &Path) -> Result<Option<SessionLock>> {
             }
         }
         let current = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-        if !current.is_file()
-            || current.nlink() != 1
-            || !same_linux_file(&locked_metadata, &current)
+        if !current.is_file() || current.nlink() != 1 || !same_unix_file(&locked_metadata, &current)
         {
             return Err("Session lock changed while acquiring it.".into());
         }
@@ -278,7 +272,7 @@ pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
 fn parent_directory(path: &Path) -> Result<&Path> {
     path.parent()
         .map(|parent| {
@@ -291,14 +285,14 @@ fn parent_directory(path: &Path) -> Result<&Path> {
         .ok_or_else(|| "Destination has no parent directory.".into())
 }
 
-#[cfg(target_os = "linux")]
-fn same_linux_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+#[cfg(target_os = "macos")]
+fn same_unix_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
-#[cfg(target_os = "linux")]
-fn unchanged_linux_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    same_linux_file(left, right)
+#[cfg(target_os = "macos")]
+fn unchanged_unix_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    same_unix_file(left, right)
         && left.uid() == right.uid()
         && left.gid() == right.gid()
         && left.mode() == right.mode()
@@ -310,8 +304,8 @@ fn unchanged_linux_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
         && left.ctime_nsec() == right.ctime_nsec()
 }
 
-#[cfg(target_os = "linux")]
-fn linux_save_destination(
+#[cfg(target_os = "macos")]
+fn macos_save_destination(
     path: &Path,
     follow_symlinks: bool,
 ) -> Result<(PathBuf, Option<fs::Metadata>)> {
@@ -330,7 +324,7 @@ fn linux_save_destination(
             if !metadata.is_file() {
                 return Err("Destination must be a regular file.".into());
             }
-            if !original.is_symlink() && !same_linux_file(&original, &metadata) {
+            if !original.is_symlink() && !same_unix_file(&original, &metadata) {
                 return Err(
                     "Destination changed while resolving it; the file has not been replaced."
                         .into(),
@@ -363,17 +357,17 @@ fn linux_save_destination(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn linux_verify_destination(
+#[cfg(target_os = "macos")]
+fn macos_verify_destination(
     path: &Path,
     destination: &Path,
     previous: Option<&fs::Metadata>,
     follow_symlinks: bool,
 ) -> Result<()> {
-    let (current_path, current) = linux_save_destination(path, follow_symlinks)?;
+    let (current_path, current) = macos_save_destination(path, follow_symlinks)?;
     let unchanged = match (previous, current.as_ref()) {
         (None, None) => true,
-        (Some(before), Some(after)) => unchanged_linux_file(before, after),
+        (Some(before), Some(after)) => unchanged_unix_file(before, after),
         _ => false,
     };
     if current_path != destination || !unchanged {
@@ -382,25 +376,17 @@ fn linux_verify_destination(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn linux_publish_new_file(staging: &Path, destination: &Path) -> std::io::Result<()> {
+#[cfg(target_os = "macos")]
+fn macos_publish_new_file(staging: &Path, destination: &Path) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
 
     let staging = CString::new(staging.as_os_str().as_bytes())
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let destination = CString::new(destination.as_os_str().as_bytes())
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    // The owned C strings outlive the syscall; no glibc 2.28 wrapper is required.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            staging.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
+    // RENAME_EXCL atomically publishes without overwriting any existing file, symlink, or dir.
+    let result =
+        unsafe { libc::renamex_np(staging.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
     if result == 0 {
         Ok(())
     } else {
@@ -408,28 +394,21 @@ fn linux_publish_new_file(staging: &Path, destination: &Path) -> std::io::Result
     }
 }
 
-/// Atomically saves bytes. Linux preserves ordinary mode bits and ownership,
+/// Atomically saves bytes. macOS preserves ordinary mode bits and ownership,
 /// follows existing document symlinks, and flushes the file and its directory.
 /// Unsafe existing targets (including hard-linked files) are rejected.
-/// New files require kernel/filesystem support for renameat2(RENAME_NOREPLACE);
+/// New files require filesystem support for renamex_np(RENAME_EXCL);
 /// unsupported systems fail rather than using a non-atomic or overwriting fallback.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     atomic_write_impl(path, bytes, true)
 }
 
 fn atomic_write_impl(path: &Path, bytes: &[u8], explicit_save: bool) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    let (destination, previous) = linux_save_destination(path, explicit_save)
+    let (destination, previous) = macos_save_destination(path, explicit_save)
         .map_err(|error| format!("Could not save {}: {error}", path.display()))?;
-    #[cfg(not(target_os = "linux"))]
-    let destination = {
-        let _ = explicit_save;
-        path
-    };
     let parent = destination
         .parent()
         .ok_or("Destination has no parent directory.")?;
-    #[cfg(target_os = "linux")]
     let directory = fs::File::open(parent)
         .map_err(|error| format!("Could not open the destination directory: {error}"))?;
     let tmp = parent.join(format!(
@@ -440,12 +419,9 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], explicit_save: bool) -> Result<(
     let mut created = false;
     let mut operation = || -> Result<()> {
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(target_os = "linux")]
-        options.mode(0o600);
+        options.write(true).create_new(true).mode(0o600);
         let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
         created = true;
-        #[cfg(target_os = "linux")]
         {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|error| error.to_string())?;
@@ -462,9 +438,19 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], explicit_save: bool) -> Result<(
                     );
                 }
                 if previous.gid() != replacement.gid() {
-                    fchown(&file, None, Some(previous.gid())).map_err(|error| {
-                        format!("Could not preserve the destination group: {error}")
-                    })?;
+                    let result = unsafe {
+                        libc::fchown(
+                            std::os::fd::AsRawFd::as_raw_fd(&file),
+                            previous.uid(),
+                            previous.gid(),
+                        )
+                    };
+                    if result != 0 {
+                        return Err(format!(
+                            "Could not preserve the destination group: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                    }
                     if file.metadata().map_err(|error| error.to_string())?.gid() != previous.gid() {
                         return Err("The filesystem did not preserve the destination group.".into());
                     }
@@ -472,7 +458,6 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], explicit_save: bool) -> Result<(
             }
         }
         file.write_all(bytes).map_err(|e| e.to_string())?;
-        #[cfg(target_os = "linux")]
         if let Some(previous) = &previous
             && explicit_save
         {
@@ -486,47 +471,17 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], explicit_save: bool) -> Result<(
         }
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        #[cfg(windows)]
         {
-            use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
-            };
-            let from: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let ok = unsafe {
-                if path.exists() {
-                    ReplaceFileW(
-                        to.as_ptr(),
-                        from.as_ptr(),
-                        std::ptr::null(),
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                    )
-                } else {
-                    MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH)
-                }
-            };
-            if ok == 0 {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-        }
-        #[cfg(all(not(windows), not(target_os = "linux")))]
-        fs::rename(&tmp, destination).map_err(|e| e.to_string())?;
-        #[cfg(target_os = "linux")]
-        {
-            linux_verify_destination(path, &destination, previous.as_ref(), explicit_save)?;
+            macos_verify_destination(path, &destination, previous.as_ref(), explicit_save)?;
             if previous.is_some() {
                 fs::rename(&tmp, &destination).map_err(|error| error.to_string())?;
             } else {
-                linux_publish_new_file(&tmp, &destination).map_err(|error| {
-                    format!("Could not atomically create the new file with renameat2(RENAME_NOREPLACE): {error}")
+                macos_publish_new_file(&tmp, &destination).map_err(|error| {
+                    format!("Could not atomically create the new file with renamex_np(RENAME_EXCL): {error}")
                 })?;
             }
         }
         created = false;
-        #[cfg(target_os = "linux")]
         directory.sync_all().map_err(|error| {
             format!("File replaced, but parent-directory flush failed; durability is not confirmed: {error}")
         })?;
@@ -571,7 +526,7 @@ fn read_recovery(path: &Path) -> Result<Option<(Vec<u8>, fs::Metadata)>> {
     }
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
     {
         if metadata.uid() != unsafe { libc::geteuid() } || metadata.nlink() != 1 {
             return Err(
@@ -583,8 +538,8 @@ fn read_recovery(path: &Path) -> Result<Option<(Vec<u8>, fs::Metadata)>> {
     let file = options
         .open(path)
         .map_err(|error| format!("Could not read recovery: {error}"))?;
-    #[cfg(target_os = "linux")]
-    if !unchanged_linux_file(
+    #[cfg(target_os = "macos")]
+    if !unchanged_unix_file(
         &metadata,
         &file.metadata().map_err(|error| error.to_string())?,
     ) {
@@ -598,8 +553,8 @@ fn read_recovery(path: &Path) -> Result<Option<(Vec<u8>, fs::Metadata)>> {
     if bytes.len() > MAX_RECOVERY_BYTES {
         return Err("Recovery exceeds the 512 MiB size limit; it has not been moved.".into());
     }
-    #[cfg(target_os = "linux")]
-    if !unchanged_linux_file(
+    #[cfg(target_os = "macos")]
+    if !unchanged_unix_file(
         &metadata,
         &file.metadata().map_err(|error| error.to_string())?,
     ) {
@@ -677,7 +632,7 @@ pub fn load_or_quarantine(path: &Path) -> Result<(Session, Option<String>)> {
 
 fn quarantine(path: &Path, previous: &fs::Metadata, stamp: u64) -> Result<PathBuf> {
     let parent = parent_directory(path)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
     let directory = {
         let metadata = fs::symlink_metadata(parent).map_err(|error| error.to_string())?;
         if !metadata.is_dir()
@@ -690,7 +645,7 @@ fn quarantine(path: &Path, previous: &fs::Metadata, stamp: u64) -> Result<PathBu
             );
         }
         let directory = fs::File::open(parent).map_err(|error| error.to_string())?;
-        if !same_linux_file(
+        if !same_unix_file(
             &metadata,
             &directory.metadata().map_err(|error| error.to_string())?,
         ) {
@@ -709,13 +664,12 @@ fn quarantine(path: &Path, previous: &fs::Metadata, stamp: u64) -> Result<PathBu
             format!("{stem}.invalid-{stamp}-{attempt}.json")
         };
         let target = parent.join(name);
-        #[cfg(target_os = "linux")]
         {
             let current = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-            if !current.is_file() || !unchanged_linux_file(previous, &current) {
+            if !current.is_file() || !unchanged_unix_file(previous, &current) {
                 return Err("Recovery changed before quarantine; it has not been moved.".into());
             }
-            match linux_publish_new_file(path, &target) {
+            match macos_publish_new_file(path, &target) {
                 Ok(()) => {
                     directory.sync_all().map_err(|error| {
                         format!(
@@ -731,14 +685,6 @@ fn quarantine(path: &Path, previous: &fs::Metadata, stamp: u64) -> Result<PathBu
                         "Could not move invalid recovery aside without overwriting: {error}"
                     ));
                 }
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = previous;
-            if !target.try_exists().map_err(|error| error.to_string())? {
-                fs::rename(path, &target).map_err(|error| error.to_string())?;
-                return Ok(target);
             }
         }
     }
@@ -835,7 +781,7 @@ mod tests {
         fs::remove_dir_all(&directory).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
     #[test]
     fn changed_recovery_is_not_quarantined_using_an_older_snapshot() {
         let directory = std::env::temp_dir().join(format!(
@@ -933,8 +879,8 @@ mod tests {
         fs::remove_dir(&dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
-    mod linux {
+    #[cfg(target_os = "macos")]
+    mod macos {
         use super::*;
         use std::{
             ffi::OsString,
@@ -946,7 +892,7 @@ mod tests {
         impl TestDirectory {
             fn new() -> Self {
                 let path = std::env::temp_dir().join(format!(
-                    "rstpd-linux-test-{}-{}",
+                    "rstpd-macos-test-{}-{}",
                     std::process::id(),
                     TEMP_ID.fetch_add(1, Ordering::Relaxed)
                 ));
@@ -1021,10 +967,10 @@ mod tests {
             fs::File::open(&staging).unwrap().sync_all().unwrap();
             let before = fs::metadata(&staging).unwrap();
 
-            linux_publish_new_file(&staging, &destination).unwrap();
+            macos_publish_new_file(&staging, &destination).unwrap();
 
             let after = fs::metadata(&destination).unwrap();
-            assert!(same_linux_file(&before, &after));
+            assert!(same_unix_file(&before, &after));
             assert_eq!(fs::read(&destination).unwrap(), b"complete\0document\r\n");
             assert_eq!(after.mode() & 0o777, 0o600);
             assert!(!staging.try_exists().unwrap());
@@ -1040,8 +986,8 @@ mod tests {
                 let external = root.path("external");
                 fs::write(&staging, b"staged bytes").unwrap();
                 fs::write(&external, b"external bytes").unwrap();
-                let (resolved, previous) = linux_save_destination(&destination, true).unwrap();
-                linux_verify_destination(&destination, &resolved, previous.as_ref(), true).unwrap();
+                let (resolved, previous) = macos_save_destination(&destination, true).unwrap();
+                macos_verify_destination(&destination, &resolved, previous.as_ref(), true).unwrap();
                 assert!(previous.is_none());
 
                 match kind {
@@ -1052,13 +998,13 @@ mod tests {
                     _ => unreachable!(),
                 }
                 let before = fs::symlink_metadata(&destination).unwrap();
-                let error = linux_publish_new_file(&staging, &destination).unwrap_err();
+                let error = macos_publish_new_file(&staging, &destination).unwrap_err();
                 assert_eq!(
                     error.kind(),
                     std::io::ErrorKind::AlreadyExists,
                     "{kind}: {error}"
                 );
-                assert!(same_linux_file(
+                assert!(same_unix_file(
                     &before,
                     &fs::symlink_metadata(&destination).unwrap()
                 ));
@@ -1084,67 +1030,46 @@ mod tests {
             let root = TestDirectory::new();
             let staging = root.path("missing-staging");
             let destination = root.path("new-document");
-            let error = linux_publish_new_file(&staging, &destination).unwrap_err();
+            let error = macos_publish_new_file(&staging, &destination).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
             assert!(!destination.try_exists().unwrap());
             assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
 
             fs::write(&staging, b"staged bytes").unwrap();
-            let error = linux_publish_new_file(&staging, &root.path("invalid\0name")).unwrap_err();
+            let error = macos_publish_new_file(&staging, &root.path("invalid\0name")).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
             assert_eq!(fs::read(&staging).unwrap(), b"staged bytes");
             assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
         }
 
         #[test]
-        fn new_file_publication_preserves_non_utf8_paths() {
+        fn new_file_publication_preserves_unicode_and_spaces() {
             let root = TestDirectory::new();
-            let staging = root.0.join(OsString::from_vec(b"staging-\xfe".to_vec()));
-            let destination = root.0.join(OsString::from_vec(b"document-\xff".to_vec()));
+            let staging = root.0.join("staging file");
+            let destination = root.0.join("document-日本語 café.txt");
             fs::write(&staging, b"staged bytes").unwrap();
-            linux_publish_new_file(&staging, &destination).unwrap();
+            macos_publish_new_file(&staging, &destination).unwrap();
             assert_eq!(fs::read(&destination).unwrap(), b"staged bytes");
             assert!(!staging.try_exists().unwrap());
         }
 
         #[test]
-        fn default_paths_require_absolute_roots_and_follow_xdg_precedence() {
-            let home = Path::new("/home/editor");
-            let fallback = home.join(".local/state/rstpd-gtk");
-            for state in [None, Some(Path::new("")), Some(Path::new("relative/state"))] {
-                assert_eq!(
-                    linux_directory_from_paths(state, Some(home)).unwrap(),
-                    fallback
-                );
-            }
-            for home in [None, Some(Path::new("relative/home")), Some(home)] {
-                assert_eq!(
-                    linux_directory_from_paths(Some(Path::new("/state")), home).unwrap(),
-                    Path::new("/state/rstpd-gtk")
-                );
-            }
-            for home in [None, Some(Path::new("")), Some(Path::new("relative/home"))] {
-                assert!(linux_directory_from_paths(None, home).is_err());
-                assert!(
-                    linux_directory_from_paths(Some(Path::new("relative/state")), home).is_err()
-                );
-            }
+        fn default_paths_require_absolute_home_and_use_application_support() {
+            assert!(macos_directory_from_home(None).is_err());
+            assert!(macos_directory_from_home(Some(Path::new(""))).is_err());
+            assert!(macos_directory_from_home(Some(Path::new("relative/home"))).is_err());
             assert_eq!(
-                linux_directory_from_paths(Some(Path::new("/")), None).unwrap(),
-                Path::new("/rstpd-gtk")
+                macos_directory_from_home(Some(Path::new("/Users/editor"))).unwrap(),
+                Path::new("/Users/editor/Library/Application Support/rstpd")
             );
         }
 
         #[test]
         fn default_paths_preserve_non_utf8_components() {
-            let home = PathBuf::from(OsString::from_vec(b"/home/editor-\xff".to_vec()));
+            let home = PathBuf::from(OsString::from_vec(b"/Users/editor-\xff".to_vec()));
             assert_eq!(
-                linux_directory_from_paths(None, Some(&home)).unwrap(),
-                home.join(".local/state/rstpd-gtk")
-            );
-            assert_eq!(
-                linux_directory_from_paths(Some(&home), None).unwrap(),
-                home.join("rstpd-gtk")
+                macos_directory_from_home(Some(&home)).unwrap(),
+                home.join("Library/Application Support/rstpd")
             );
         }
 
@@ -1164,7 +1089,7 @@ mod tests {
             );
             assert!(parent_directory(Path::new("/")).is_err());
             assert!(parent_directory(Path::new("")).is_err());
-            let (path, metadata) = linux_save_destination(Path::new("Cargo.toml"), true).unwrap();
+            let (path, metadata) = macos_save_destination(Path::new("Cargo.toml"), true).unwrap();
             assert!(path.is_absolute());
             assert!(metadata.unwrap().is_file());
         }
@@ -1339,26 +1264,26 @@ mod tests {
             let root = TestDirectory::new();
             let path = root.path("document");
             fs::write(&path, b"before").unwrap();
-            let (destination, previous) = linux_save_destination(&path, true).unwrap();
+            let (destination, previous) = macos_save_destination(&path, true).unwrap();
             fs::write(&path, b"external edit with another size").unwrap();
             assert!(
-                linux_verify_destination(&path, &destination, previous.as_ref(), true).is_err()
+                macos_verify_destination(&path, &destination, previous.as_ref(), true).is_err()
             );
             assert_eq!(fs::read(&path).unwrap(), b"external edit with another size");
 
             let new = root.path("new");
-            let (destination, previous) = linux_save_destination(&new, true).unwrap();
+            let (destination, previous) = macos_save_destination(&new, true).unwrap();
             fs::write(&new, b"created externally").unwrap();
-            assert!(linux_verify_destination(&new, &destination, previous.as_ref(), true).is_err());
+            assert!(macos_verify_destination(&new, &destination, previous.as_ref(), true).is_err());
             assert_eq!(fs::read(&new).unwrap(), b"created externally");
 
             let link = root.path("link");
             symlink("document", &link).unwrap();
-            let (destination, previous) = linux_save_destination(&link, true).unwrap();
+            let (destination, previous) = macos_save_destination(&link, true).unwrap();
             fs::remove_file(&link).unwrap();
             symlink("new", &link).unwrap();
             assert!(
-                linux_verify_destination(&link, &destination, previous.as_ref(), true).is_err()
+                macos_verify_destination(&link, &destination, previous.as_ref(), true).is_err()
             );
             assert_eq!(fs::read(&new).unwrap(), b"created externally");
         }
@@ -1382,7 +1307,7 @@ mod tests {
                 lock_directory(&directory)
                     .err()
                     .unwrap()
-                    .contains("Another rstpd-gtk session")
+                    .contains("Another rstpd session")
             );
             drop(lock);
             assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
@@ -1396,12 +1321,12 @@ mod tests {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "session::tests::linux::lock_probe",
+                    "session::tests::macos::lock_probe",
                     "--ignored",
                     "--nocapture",
                 ])
-                .env("RSTPD_GTK_TEST_LOCK_DIRECTORY", directory)
-                .env("RSTPD_GTK_TEST_LOCK_EXPECTED", expected)
+                .env("RSTPD_TEST_LOCK_DIRECTORY", directory)
+                .env("RSTPD_TEST_LOCK_EXPECTED", expected)
                 .output()
                 .unwrap();
             assert!(
@@ -1416,11 +1341,11 @@ mod tests {
         #[test]
         #[ignore = "subprocess fixture exercised by locking_contends_across_processes"]
         fn lock_probe() {
-            let path = std::env::var_os("RSTPD_GTK_TEST_LOCK_DIRECTORY").unwrap();
-            let expected = std::env::var("RSTPD_GTK_TEST_LOCK_EXPECTED").unwrap();
+            let path = std::env::var_os("RSTPD_TEST_LOCK_DIRECTORY").unwrap();
+            let expected = std::env::var("RSTPD_TEST_LOCK_EXPECTED").unwrap();
             let result = lock_directory(Path::new(&path));
             match expected.as_str() {
-                "blocked" => assert!(result.err().unwrap().contains("Another rstpd-gtk session")),
+                "blocked" => assert!(result.err().unwrap().contains("Another rstpd session")),
                 "acquired" => assert!(result.is_ok()),
                 _ => panic!("unknown lock probe expectation"),
             }

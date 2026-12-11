@@ -152,9 +152,9 @@ fn unreadable_file_types_are_not_misreported_as_quarantined_recovery() {
     assert!(path.is_dir());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os = "macos")]
 #[test]
-fn linux_recovery_symlinks_and_hard_links_remain_untouched() {
+fn macos_recovery_symlinks_and_hard_links_remain_untouched() {
     use std::os::unix::fs::symlink;
     let workspace = Workspace::new();
     let original = workspace.0.join("original.json");
