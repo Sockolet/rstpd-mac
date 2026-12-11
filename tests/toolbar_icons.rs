@@ -1,10 +1,11 @@
+mod support;
+
 use rstpd::{
     cocoa, editor,
     toolbar::{self, Button},
 };
 use std::{cell::Cell, rc::Rc};
 
-#[test]
 fn toolbar_uses_native_sf_symbols_and_accessible_labels() {
     editor::init_app().unwrap();
     let window = cocoa::Window::new("toolbar", 640, 480, 320, 240, || {}, |_| false).unwrap();
@@ -42,4 +43,12 @@ fn toolbar_uses_native_sf_symbols_and_accessible_labels() {
         toolbar.trigger_item(index);
         assert_eq!(called.get(), expected.command);
     }
+}
+
+// AppKit needs the process main thread, so this target uses `harness = false`.
+fn main() {
+    support::run(&[(
+        "toolbar_uses_native_sf_symbols_and_accessible_labels",
+        toolbar_uses_native_sf_symbols_and_accessible_labels,
+    )]);
 }

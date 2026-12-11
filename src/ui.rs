@@ -240,11 +240,15 @@ fn queue(event: Event) {
 }
 
 fn message(parent: Option<&cocoa::Window>, text: &str, kind: i32, buttons: &[&str]) -> i32 {
-    #[cfg(test)]
-    assert!(
-        tests::consume_expected_message(),
-        "Unexpected native dialog: {text}"
-    );
+    // `cargo test` also builds the real binary with `gui-tests` (through the self
+    // dev-dependency), so outside unit tests only enforce this in AppKit test mode.
+    #[cfg(any(test, feature = "gui-tests"))]
+    if cfg!(test) || cocoa::is_test_mode() {
+        assert!(
+            tests::consume_expected_message(),
+            "Unexpected native dialog: {text}"
+        );
+    }
     cocoa::alert(parent, text, kind, buttons)
 }
 
@@ -583,7 +587,7 @@ fn make_compare_pane(
 }
 
 impl App {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "gui-tests"))]
     fn new(directory: &Path) -> Result<Self> {
         let lock = session::lock_directory(directory)?;
         Self::new_with_lock(directory, lock)
@@ -795,7 +799,7 @@ impl App {
     fn effective_wrap(&self) -> bool {
         self.wrap && !(self.comparing && self.compare_options.align)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "gui-tests"))]
     fn pane_documents(&self) -> (u64, Option<u64>) {
         (
             self.documents[self.primary].snapshot.id,
@@ -4254,8 +4258,8 @@ impl Drop for App {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(any(test, feature = "gui-tests"))]
+pub mod tests;
 
 thread_local! {
     static RESULTS_VIEW: Cell<*mut std::ffi::c_void> = const { Cell::new(std::ptr::null_mut()) };

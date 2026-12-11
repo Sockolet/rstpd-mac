@@ -494,6 +494,15 @@ AppKit tests run with `NSApplicationActivationPolicyAccessory` so they do not
 steal desktop focus. They require a logged-in macOS session (a GitHub Actions
 `macos-15` runner is sufficient); there is no Xvfb equivalent.
 
+AppKit only creates windows on the process main thread, while the default test
+harness runs tests on worker threads. The GUI tests (`ui_workflows`,
+`native_editor`, `symbols_and_counts`, `syntax_highlighting`, `toolbar_icons`)
+therefore use `harness = false` and run from `main` through `tests/support`,
+which honours name filters, `--exact`, `--skip`, `--list` and `--ignored`, and
+scopes each test in a `cocoa::AutoreleasePool`. The `gui-tests` feature, enabled
+for `cargo test` through a dev-dependency, exposes the in-crate workflow test to
+`tests/ui_workflows.rs`.
+
 `./scripts/build.sh` combines bootstrap, tests and a single-architecture release
 build. `./scripts/package-macos.sh` builds both `arm64` and `x86_64`, creates a
 Universal `.app`, generates HiDPI Scintilla cursor TIFFs, renders the icon,

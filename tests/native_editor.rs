@@ -1,4 +1,7 @@
+mod support;
+
 use rstpd::{
+    cocoa,
     core::{EditorFont, MAX_DOCUMENT_BYTES},
     editor::{self, Editor, Palette, sci::*},
     languages,
@@ -23,8 +26,9 @@ fn style_font(editor: &Editor, style: usize) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
-#[test]
 fn native_editing_unicode_split_selection_highlighting_and_undo() {
+    // No run loop drains autoreleased AppKit objects here, so scope them explicitly.
+    let pool = cocoa::AutoreleasePool::new();
     unsafe {
         assert!(
             Editor::new().is_err(),
@@ -340,6 +344,7 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
         drop(left);
         drop(right);
         drop(notifications);
+        drop(pool);
         assert!(
             callback_lifetime.upgrade().is_none(),
             "Notification callbacks must be released."
@@ -351,4 +356,12 @@ fn native_editing_unicode_split_selection_highlighting_and_undo() {
         assert_eq!(replacement.text().unwrap(), text);
         assert_eq!(uri_notification.text.as_deref(), Some(dropped_uris));
     }
+}
+
+// AppKit needs the process main thread, so this target uses `harness = false`.
+fn main() {
+    support::run(&[(
+        "native_editing_unicode_split_selection_highlighting_and_undo",
+        native_editing_unicode_split_selection_highlighting_and_undo,
+    )]);
 }

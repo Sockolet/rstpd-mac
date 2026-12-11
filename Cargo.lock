@@ -314,6 +314,7 @@ dependencies = [
  "pulldown-cmark",
  "regex",
  "roxmltree",
+ "rstpd",
  "serde",
  "serde_json",
  "similar",

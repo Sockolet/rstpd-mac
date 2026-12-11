@@ -20,6 +20,37 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 similar = "2"
 
+[features]
+# Exposes the in-crate AppKit workflow test (`ui::tests`) so that it can be run
+# from `tests/ui_workflows.rs`, which has its own `main` on the process main thread.
+gui-tests = []
+
+[dev-dependencies]
+# Enables `gui-tests` for every `cargo test` run.
+rstpd = { path = ".", features = ["gui-tests"] }
+
+# AppKit refuses to create windows off the main thread, and the default libtest
+# harness runs every test on a worker thread, so GUI tests supply their own main.
+[[test]]
+name = "ui_workflows"
+harness = false
+
+[[test]]
+name = "native_editor"
+harness = false
+
+[[test]]
+name = "symbols_and_counts"
+harness = false
+
+[[test]]
+name = "syntax_highlighting"
+harness = false
+
+[[test]]
+name = "toolbar_icons"
+harness = false
+
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
 

@@ -1553,8 +1553,9 @@ fn exercise_dynamic_tab_overflow(directory: &Path) {
     EVENTS.with(|events| events.borrow_mut().clear());
 }
 
-#[test]
-fn macos_workflows_preserve_editing_features_and_recovery() {
+/// Needs the process main thread (AppKit), so it is not a libtest `#[test]`:
+/// `tests/ui_workflows.rs` runs it.
+pub fn macos_workflows_preserve_editing_features_and_recovery() {
     crate::cocoa::init(true).expect("AppKit must initialize for GUI tests");
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "rstpd-macos-workflows-{}-{}",

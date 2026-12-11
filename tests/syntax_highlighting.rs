@@ -1,3 +1,5 @@
+mod support;
+
 use rstpd::{
     editor::{self, Editor, Palette, sci::*},
     languages,
@@ -10,7 +12,6 @@ fn color_at(editor: &Editor, text: &str, needle: &str) -> isize {
     editor.send(SCI_STYLEGETFORE, style, 0)
 }
 
-#[test]
 fn markdown_has_visible_syntax_in_both_themes() {
     {
         editor::init_app().unwrap();
@@ -116,4 +117,12 @@ fn markdown_has_visible_syntax_in_both_themes() {
         parent.destroy();
         editor.mark_destroyed();
     }
+}
+
+// AppKit needs the process main thread, so this target uses `harness = false`.
+fn main() {
+    support::run(&[(
+        "markdown_has_visible_syntax_in_both_themes",
+        markdown_has_visible_syntax_in_both_themes,
+    )]);
 }

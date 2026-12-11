@@ -1,3 +1,5 @@
+mod support;
+
 use rstpd::{
     core::{Search, SearchMode},
     editor::{CharacterCounts, Editor, Palette, sci::*},
@@ -20,7 +22,6 @@ fn representation(editor: &Editor, ch: char) -> String {
     String::from_utf8(output[..length.max(0) as usize].to_vec()).unwrap()
 }
 
-#[test]
 fn native_symbols_counts_and_results_preserve_document_state() {
     rstpd::editor::init_app().unwrap();
     let parent = rstpd::editor::HostWindow::new("rstpd", 800, 600).unwrap();
@@ -186,7 +187,6 @@ fn native_symbols_counts_and_results_preserve_document_state() {
     right.mark_destroyed();
 }
 
-#[test]
 fn counts_use_the_requested_wording() {
     assert_eq!(
         CharacterCounts {
@@ -212,4 +212,18 @@ fn counts_use_the_requested_wording() {
         .to_string(),
         "1 of 1 character"
     );
+}
+
+// AppKit needs the process main thread, so this target uses `harness = false`.
+fn main() {
+    support::run(&[
+        (
+            "native_symbols_counts_and_results_preserve_document_state",
+            native_symbols_counts_and_results_preserve_document_state,
+        ),
+        (
+            "counts_use_the_requested_wording",
+            counts_use_the_requested_wording,
+        ),
+    ]);
 }

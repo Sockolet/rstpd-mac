@@ -151,6 +151,7 @@ struct RstpdJsonRowC {
 
 unsafe extern "C" {
     fn rstpd_app_init(headless_test_mode: bool) -> bool;
+    fn rstpd_app_is_test_mode() -> bool;
     fn rstpd_app_is_initialized() -> bool;
     fn rstpd_app_run(interval_ms: u32, tick: extern "C" fn(*mut c_void), user_data: *mut c_void);
     fn rstpd_app_stop();
@@ -617,12 +618,51 @@ impl KeyEvent {
     }
 }
 
+unsafe extern "C" {
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+/// An Objective-C autorelease pool for code that runs without an AppKit run loop.
+///
+/// The running application drains a pool for every event, but a `main` that drives
+/// AppKit by hand (the GUI test targets) never does, so views and windows that AppKit
+/// autoreleased stay alive. Drop the guard on the thread that created it.
+pub struct AutoreleasePool {
+    pool: *mut c_void,
+}
+
+impl AutoreleasePool {
+    pub fn new() -> Self {
+        Self {
+            pool: unsafe { objc_autoreleasePoolPush() },
+        }
+    }
+}
+
+impl Default for AutoreleasePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        unsafe { objc_autoreleasePoolPop(self.pool) };
+    }
+}
+
 pub fn init(test_mode: bool) -> Result<()> {
     if unsafe { rstpd_app_init(test_mode) } {
         Ok(())
     } else {
         Err("Could not initialize AppKit on the main thread.".into())
     }
+}
+
+/// Whether AppKit was initialized by `init(true)`, as the GUI tests do.
+pub fn is_test_mode() -> bool {
+    unsafe { rstpd_app_is_test_mode() }
 }
 
 pub fn is_initialized() -> bool {

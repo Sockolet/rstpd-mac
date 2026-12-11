@@ -33,12 +33,14 @@ static bool g_fontResponseSet = false;
 static bool g_fontResponseAccepted = false;
 static RstpdFontC g_fontResponse;
 static bool g_fontOpened = false;
+static bool g_fontInitialRecorded = false;
 static RstpdFontC g_fontInitial;
 
 static bool g_compareResponseSet = false;
 static bool g_compareResponseAccepted = false;
 static RstpdCompareOptionsC g_compareResponse;
 static bool g_compareOpened = false;
+static bool g_compareInitialRecorded = false;
 static RstpdCompareOptionsC g_compareInitial;
 
 static NSString *rstpd_string(const char *text) {
@@ -285,6 +287,10 @@ bool rstpd_app_init(bool headless_test_mode) {
     }
     g_initialized = true;
     return true;
+}
+
+bool rstpd_app_is_test_mode(void) {
+    return g_testMode;
 }
 
 bool rstpd_app_is_initialized(void) {
@@ -3145,6 +3151,7 @@ static void rstpd_copy_family(RstpdFontC *destination, NSString *family) {
 }
 
 void rstpd_test_set_font_dialog_response(bool accepted, const RstpdFontC *response) {
+    g_fontInitialRecorded = false;
     g_fontResponseSet = true;
     g_fontResponseAccepted = accepted;
     if (response != nullptr) {
@@ -3156,7 +3163,8 @@ bool rstpd_test_font_dialog_initial(RstpdFontC *out) {
     if (out != nullptr) {
         *out = g_fontInitial;
     }
-    return g_fontOpened;
+    // Independent of g_fontOpened, which rstpd_test_take_font_dialog_opened() clears.
+    return g_fontInitialRecorded;
 }
 
 bool rstpd_test_take_font_dialog_opened(void) {
@@ -3170,6 +3178,7 @@ bool rstpd_font_dialog(void *parent, const RstpdFontC *initial, RstpdFontC *out)
         return false;
     }
     g_fontInitial = *initial;
+    g_fontInitialRecorded = true;
     g_fontOpened = true;
     if (g_fontResponseSet) {
         g_fontResponseSet = false;
@@ -3274,6 +3283,7 @@ bool rstpd_font_dialog(void *parent, const RstpdFontC *initial, RstpdFontC *out)
 
 void rstpd_test_set_compare_dialog_response(bool accepted,
                                             const RstpdCompareOptionsC *response) {
+    g_compareInitialRecorded = false;
     g_compareResponseSet = true;
     g_compareResponseAccepted = accepted;
     if (response != nullptr) {
@@ -3285,7 +3295,8 @@ bool rstpd_test_compare_dialog_initial(RstpdCompareOptionsC *out) {
     if (out != nullptr) {
         *out = g_compareInitial;
     }
-    return g_compareOpened;
+    // Independent of g_compareOpened, which the take-opened hook clears.
+    return g_compareInitialRecorded;
 }
 
 bool rstpd_test_take_compare_dialog_opened(void) {
@@ -3300,6 +3311,7 @@ bool rstpd_compare_options_dialog(void *parent, const RstpdCompareOptionsC *init
         return false;
     }
     g_compareInitial = *initial;
+    g_compareInitialRecorded = true;
     g_compareOpened = true;
     if (g_compareResponseSet) {
         g_compareResponseSet = false;

@@ -94,6 +94,7 @@ typedef void (*RstpdTreeFn)(void *user_data, uint64_t index);
 
 /* Application lifecycle. */
 bool rstpd_app_init(bool headless_test_mode);
+bool rstpd_app_is_test_mode(void);
 bool rstpd_app_is_initialized(void);
 void rstpd_app_run(uint32_t interval_ms, RstpdVoidFn tick, void *user_data);
 void rstpd_app_stop(void);
