@@ -1727,7 +1727,9 @@ enum {
 }
 
 - (void)setFolderVisible:(BOOL)visible {
-    self.folderVisible = visible;
+    // Assign the ivar directly: `self.folderVisible = ...` would call this very
+    // method (it is the synthesized setter) and recurse until the stack overflows.
+    _folderVisible = visible;
     for (NSView *view in self.folderViews) {
         view.hidden = !visible;
     }
