@@ -755,10 +755,33 @@ bool rstpd_menu_activate_command(uint32_t command) {
 @end
 
 @implementation RstpdToolbarDelegate
+// Consecutive entries with the same group become one NSToolbarItemGroup, so they share a
+// single capsule. A flexible space after the first group keeps it beside the title and
+// pushes the remaining groups to the trailing edge, as standard Mac toolbars do.
+- (NSArray<NSArray<NSNumber *> *> *)groups {
+    NSMutableArray<NSArray<NSNumber *> *> *groups = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *current = nil;
+    NSNumber *currentGroup = nil;
+    for (NSUInteger i = 0; i < self.entries.count; i++) {
+        NSNumber *group = self.entries[i][@"group"];
+        if (current == nil || ![group isEqualToNumber:currentGroup]) {
+            current = [NSMutableArray array];
+            currentGroup = group;
+            [groups addObject:current];
+        }
+        [current addObject:@(i)];
+    }
+    return groups;
+}
+
 - (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
     NSMutableArray<NSToolbarItemIdentifier> *identifiers = [NSMutableArray array];
-    for (NSUInteger i = 0; i < self.entries.count; i++) {
-        [identifiers addObject:[NSString stringWithFormat:@"rstpd.tool.%lu", (unsigned long)i]];
+    NSArray<NSArray<NSNumber *> *> *groups = [self groups];
+    for (NSUInteger g = 0; g < groups.count; g++) {
+        [identifiers addObject:[NSString stringWithFormat:@"rstpd.group.%lu", (unsigned long)g]];
+        if (g == 0 && groups.count > 1) {
+            [identifiers addObject:NSToolbarFlexibleSpaceItemIdentifier];
+        }
     }
     return identifiers;
 }
@@ -767,23 +790,11 @@ bool rstpd_menu_activate_command(uint32_t command) {
     return [self toolbarAllowedItemIdentifiers:toolbar];
 }
 
-- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar
-        itemForItemIdentifier:(NSToolbarItemIdentifier)itemIdentifier
-    willBeInsertedIntoToolbar:(BOOL)flag {
-    NSUInteger index = NSUIntegerMax;
-    for (NSUInteger i = 0; i < self.entries.count; i++) {
-        if ([[NSString stringWithFormat:@"rstpd.tool.%lu", (unsigned long)i]
-                isEqualToString:itemIdentifier]) {
-            index = i;
-            break;
-        }
-    }
-    if (index == NSUIntegerMax) {
-        return nil;
-    }
+- (NSToolbarItem *)buttonItemAt:(NSUInteger)index {
     NSDictionary<NSString *, id> *entry = self.entries[index];
     NSString *name = entry[@"name"];
-    NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:itemIdentifier];
+    NSToolbarItem *item = [[NSToolbarItem alloc]
+        initWithItemIdentifier:[NSString stringWithFormat:@"rstpd.tool.%lu", (unsigned long)index]];
     item.label = name;
     item.paletteLabel = name;
     item.toolTip = entry[@"tooltip"];
@@ -793,11 +804,37 @@ bool rstpd_menu_activate_command(uint32_t command) {
         image = [NSImage imageNamed:NSImageNameActionTemplate];
     }
     item.image = image;
+    item.bordered = YES;
     item.autovalidates = NO;
     item.target = self;
     item.action = @selector(fire:);
     item.tag = [entry[@"command"] integerValue];
     return item;
+}
+
+- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar
+        itemForItemIdentifier:(NSToolbarItemIdentifier)itemIdentifier
+    willBeInsertedIntoToolbar:(BOOL)flag {
+    NSArray<NSArray<NSNumber *> *> *groups = [self groups];
+    for (NSUInteger g = 0; g < groups.count; g++) {
+        if (![[NSString stringWithFormat:@"rstpd.group.%lu", (unsigned long)g]
+                isEqualToString:itemIdentifier]) {
+            continue;
+        }
+        NSMutableArray<NSToolbarItem *> *subitems = [NSMutableArray array];
+        NSMutableArray<NSString *> *labels = [NSMutableArray array];
+        for (NSNumber *index in groups[g]) {
+            NSToolbarItem *item = [self buttonItemAt:index.unsignedIntegerValue];
+            [subitems addObject:item];
+            [labels addObject:item.label];
+        }
+        NSToolbarItemGroup *group = [[NSToolbarItemGroup alloc] initWithItemIdentifier:itemIdentifier];
+        group.subitems = subitems;
+        group.label = [labels componentsJoinedByString:@", "];
+        group.paletteLabel = group.label;
+        return group;
+    }
+    return nil;
 }
 
 - (void)fire:(NSToolbarItem *)item {
@@ -806,6 +843,20 @@ bool rstpd_menu_activate_command(uint32_t command) {
     }
 }
 @end
+
+// The buttons in entry order, without spaces and with groups flattened, so that index-based
+// queries address the same buttons that rstpd_toolbar_attach was given.
+static NSArray<NSToolbarItem *> *rstpd_toolbar_buttons(NSToolbar *toolbar) {
+    NSMutableArray<NSToolbarItem *> *buttons = [NSMutableArray array];
+    for (NSToolbarItem *item in toolbar.items) {
+        if ([item isKindOfClass:[NSToolbarItemGroup class]]) {
+            [buttons addObjectsFromArray:((NSToolbarItemGroup *)item).subitems];
+        } else if ([item.itemIdentifier hasPrefix:@"rstpd.tool."]) {
+            [buttons addObject:item];
+        }
+    }
+    return buttons;
+}
 
 void *rstpd_toolbar_attach(void *window, const RstpdToolbarButtonC *buttons, size_t count,
                            RstpdCmdFn callback, void *user_data) {
@@ -823,6 +874,7 @@ void *rstpd_toolbar_attach(void *window, const RstpdToolbarButtonC *buttons, siz
             @"name" : rstpd_string(buttons[i].name),
             @"tooltip" : rstpd_string(buttons[i].tooltip),
             @"symbol" : rstpd_string(buttons[i].sf_symbol),
+            @"group" : @(buttons[i].group),
         }];
     }
     delegate.entries = entries;
@@ -833,13 +885,13 @@ void *rstpd_toolbar_attach(void *window, const RstpdToolbarButtonC *buttons, siz
     toolbar.allowsUserCustomization = NO;
     objc_setAssociatedObject(toolbar, &rstpdToolbarDelegateKey, delegate,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    value.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
+    value.toolbarStyle = NSWindowToolbarStyleUnified;
     value.toolbar = toolbar;
     return (__bridge_retained void *)toolbar;
 }
 
 size_t rstpd_toolbar_item_count(void *toolbar) {
-    return toolbar != nullptr ? ((__bridge NSToolbar *)toolbar).items.count : 0;
+    return toolbar != nullptr ? rstpd_toolbar_buttons((__bridge NSToolbar *)toolbar).count : 0;
 }
 
 bool rstpd_toolbar_item_info(void *toolbar, size_t index, const char **name,
@@ -848,10 +900,11 @@ bool rstpd_toolbar_item_info(void *toolbar, size_t index, const char **name,
         return false;
     }
     NSToolbar *value = (__bridge NSToolbar *)toolbar;
-    if (index >= value.items.count) {
+    NSArray<NSToolbarItem *> *buttons = rstpd_toolbar_buttons(value);
+    if (index >= buttons.count) {
         return false;
     }
-    NSToolbarItem *item = value.items[index];
+    NSToolbarItem *item = buttons[index];
     if (name != nullptr) *name = item.label.UTF8String;
     if (tooltip != nullptr) *tooltip = item.toolTip.UTF8String;
     RstpdToolbarDelegate *delegate =
@@ -871,10 +924,11 @@ void rstpd_toolbar_trigger_item(void *toolbar, size_t index) {
         return;
     }
     NSToolbar *value = (__bridge NSToolbar *)toolbar;
-    if (index >= value.items.count) {
+    NSArray<NSToolbarItem *> *buttons = rstpd_toolbar_buttons(value);
+    if (index >= buttons.count) {
         return;
     }
-    NSToolbarItem *item = value.items[index];
+    NSToolbarItem *item = buttons[index];
     RstpdToolbarDelegate *delegate = (RstpdToolbarDelegate *)value.delegate;
     if (delegate != nil) {
         [delegate fire:item];
@@ -886,7 +940,8 @@ bool rstpd_toolbar_item_has_image(void *toolbar, size_t index) {
         return false;
     }
     NSToolbar *value = (__bridge NSToolbar *)toolbar;
-    return index < value.items.count && value.items[index].image != nil;
+    NSArray<NSToolbarItem *> *buttons = rstpd_toolbar_buttons(value);
+    return index < buttons.count && buttons[index].image != nil;
 }
 
 void rstpd_toolbar_destroy(void *toolbar) {

@@ -1,9 +1,14 @@
 use crate::{
-    core::{Highlight, MAX_DOCUMENT_BYTES, Result},
+    core::{Highlight, MAX_DOCUMENT_BYTES, MAX_TOOL_BYTES, Result},
     syntax::{Role, Style},
 };
-use pulldown_cmark::{Event, Options, Parser, Tag};
-use std::time::{Duration, Instant};
+use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream};
+use regex::Regex;
+use std::{
+    collections::HashMap,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 pub const HEADING: u8 = 6;
 pub const CODE_BLOCK: u8 = 21;
@@ -40,6 +45,119 @@ pub fn styles() -> [Style; 256] {
     styles[25] = make(Role::Link, false, true, true, false);
     styles[27] = make(Role::Tag, false, false, false, false);
     styles
+}
+
+/// Renders the document body as HTML for the viewer window. Raw HTML passes through:
+/// the viewer, not this function, is what keeps scripts and remote content from loading.
+pub fn render(text: &str) -> Result<String> {
+    if text.len() > MAX_TOOL_BYTES {
+        return Err("The Markdown viewer is limited to 16 MiB documents.".into());
+    }
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut events = Vec::new();
+    let mut anchors: HashMap<String, usize> = HashMap::new();
+    let mut heading: Option<(usize, String)> = None;
+    // Links, images, code and metadata, inside which a bare URL stays as written.
+    let mut literal = 0usize;
+    for event in TextMergeStream::new(Parser::new_ext(text, options)) {
+        match &event {
+            Event::Start(Tag::Heading { .. }) => heading = Some((events.len(), String::new())),
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some((start, title)) = heading.take()
+                    && let Event::Start(Tag::Heading { id, .. }) = &mut events[start]
+                {
+                    *id = Some(anchor(&title, &mut anchors).into());
+                }
+            }
+            Event::Start(
+                Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_) | Tag::MetadataBlock(_),
+            ) => literal += 1,
+            Event::End(
+                TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock | TagEnd::MetadataBlock(_),
+            ) => literal -= 1,
+            Event::Text(part) | Event::Code(part) => {
+                if let Some((_, title)) = &mut heading {
+                    title.push_str(part);
+                }
+            }
+            _ => {}
+        }
+        match event {
+            Event::Text(part) if literal == 0 && part.contains("://") => {
+                link_urls(&part, &mut events)
+            }
+            event => events.push(event),
+        }
+    }
+    let mut html = String::with_capacity(text.len() * 3 / 2);
+    pulldown_cmark::html::push_html(&mut html, events.into_iter());
+    Ok(html)
+}
+
+/// The GitHub-style anchor for a heading: `API & Usage` is `api--usage`, and a repeated
+/// heading gets a numeric suffix.
+fn anchor(title: &str, used: &mut HashMap<String, usize>) -> String {
+    let slug: String = title
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            ' ' => Some('-'),
+            '-' | '_' => Some(c),
+            c => c.is_alphanumeric().then_some(c),
+        })
+        .collect();
+    let count = used.entry(slug.clone()).or_insert(0);
+    *count += 1;
+    match *count {
+        1 => slug,
+        n => format!("{slug}-{}", n - 1),
+    }
+}
+
+/// Pushes `text`, turning bare web addresses into links as GitHub does.
+fn link_urls(text: &str, events: &mut Vec<Event<'_>>) {
+    static URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bhttps?://[^\s<>]+").expect("static pattern"));
+    let mut end = 0;
+    for found in URL.find_iter(text) {
+        let mut url = found.as_str();
+        // Sentence punctuation, and a parenthesis that opened before the address, are
+        // not part of it: "(see https://a.b/c_(d))." links https://a.b/c_(d)
+        loop {
+            let trimmed = url.trim_end_matches(['.', ',', ':', ';', '!', '?', '\'', '"', '*', '_']);
+            let unbalanced = trimmed.ends_with(')')
+                && trimmed.matches(')').count() > trimmed.matches('(').count();
+            let next = if unbalanced {
+                &trimmed[..trimmed.len() - 1]
+            } else {
+                trimmed
+            };
+            if next.len() == url.len() {
+                break;
+            }
+            url = next;
+        }
+        if url.ends_with("//") {
+            continue;
+        }
+        events.push(Event::Text(text[end..found.start()].to_owned().into()));
+        events.push(Event::Start(Tag::Link {
+            link_type: LinkType::Autolink,
+            dest_url: url.to_owned().into(),
+            title: CowStr::Borrowed(""),
+            id: CowStr::Borrowed(""),
+        }));
+        events.push(Event::Text(url.to_owned().into()));
+        events.push(Event::End(TagEnd::Link));
+        end = found.start() + url.len();
+    }
+    events.push(Event::Text(text[end..].to_owned().into()));
 }
 
 pub fn highlight(text: &str) -> Result<Highlight> {
@@ -242,5 +360,44 @@ mod tests {
         let plain = highlight("No formatting now").unwrap();
         assert!(plain.styles.iter().all(|style| *style == 0));
         assert!(plain.strikes.is_empty());
+    }
+
+    #[test]
+    fn viewer_renders_github_markdown() {
+        let html = render(concat!(
+            "---\ntitle: hidden\n---\n# API & `Usage`\n\n# Repeat\n\n# Repeat\n\n",
+            "| a | b |\n|---|:-:|\n| 1 | ~~2~~ |\n\n- [x] done\n\n",
+            "> [!WARNING]\n> careful\n\n```rust\nlet a = \"<b>\"; // https://code.example\n```\n",
+        ))
+        .unwrap();
+        for expected in [
+            "<h1 id=\"api--usage\">",
+            "<h1 id=\"repeat\">",
+            "<h1 id=\"repeat-1\">",
+            "<th style=\"text-align: center\">",
+            "<del>2</del>",
+            "type=\"checkbox\" checked",
+            "markdown-alert-warning",
+            "<pre><code class=\"language-rust\">let a = \"&lt;b&gt;\"; // https://code.example",
+        ] {
+            assert!(html.contains(expected), "{expected} not in {html}");
+        }
+        assert!(!html.contains("hidden"));
+    }
+
+    #[test]
+    fn viewer_links_bare_addresses() {
+        let html =
+            render("(see https://a.example/c_(d)). [x](https://b.example) https:// é").unwrap();
+        assert_eq!(
+            html,
+            "<p>(see <a href=\"https://a.example/c_(d)\">https://a.example/c_(d)</a>). \
+             <a href=\"https://b.example\">x</a> https:// é</p>\n"
+        );
+    }
+
+    #[test]
+    fn viewer_rejects_oversized_documents() {
+        assert!(render(&"a".repeat(MAX_TOOL_BYTES + 1)).is_err());
     }
 }

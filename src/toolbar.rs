@@ -5,6 +5,9 @@ pub struct Button {
     pub name: &'static str,
     pub tooltip: &'static str,
     pub icon: &'static str,
+    /// Consecutive buttons with the same group share one toolbar capsule. The first
+    /// group sits beside the window title; the rest are pushed to the trailing edge.
+    pub group: u32,
 }
 
 pub fn attach(

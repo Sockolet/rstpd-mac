@@ -178,6 +178,106 @@ fn exercise_editor_font_selection(app: &mut App) {
     pump(app);
 }
 
+fn wait_for_viewer(app: &mut App, script: &str, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        pump(app);
+        let actual = app
+            .markdown_view
+            .as_ref()
+            .expect("viewer is open")
+            .window
+            .test_eval(script);
+        if actual == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{script}: expected {expected:?}, got {actual:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn exercise_markdown_viewer(app: &mut App, directory: &Path) {
+    let folder = directory.join("md viewer");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("dot.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="7" height="7"/>"#,
+    )
+    .unwrap();
+    let path = folder.join("read me.md");
+    let source = concat!(
+        "# Title\n\n**bold**\n\n![local](dot.svg)\n\n![remote](https://example.invalid/a.png)\n\n",
+        "<img src=\"x\" onerror=\"document.title='ran'\"><script>document.title='ran'</script>\n\n",
+        "</main>\n\n[other](other.md) [jump](#title)\n",
+    );
+    fs::write(&path, source).unwrap();
+    app.open_path(&path, None).unwrap();
+    let toolbar = app.toolbar.as_ref().unwrap();
+    let last = toolbar.item_count() - 1;
+    assert_eq!(toolbar.item_info(last).unwrap().3, MARKDOWN_VIEW as u32);
+    toolbar.trigger_item(last);
+    wait_for_viewer(
+        app,
+        "document.querySelector('h1#title')?.textContent",
+        "Title",
+    );
+    wait_for_viewer(app, "document.querySelector('strong').textContent", "bold");
+    wait_for_viewer(
+        app,
+        "document.querySelector('img[alt=local]').naturalWidth",
+        "7",
+    );
+    wait_for_viewer(
+        app,
+        "document.querySelector('.rstpd-blocked-image').textContent",
+        "remote",
+    );
+    wait_for_viewer(app, "document.scripts.length + document.title", "0");
+
+    // Edits appear without reopening, and commands from another tab retarget the window.
+    app.editor().replace(0..0, "Live edit\n\n").unwrap();
+    wait_for_viewer(app, "document.querySelector('p').textContent", "Live edit");
+    app.editor()
+        .replace(0..0, &"filler\n\n".repeat(200))
+        .unwrap();
+    wait_for_viewer(app, "document.querySelector('p').textContent", "filler");
+    app.markdown_view.as_ref().unwrap().window.test_page_down();
+    wait_for_viewer(app, "document.body.scrollTop > 100", "1");
+    wait_for_viewer(
+        app,
+        "document.body.scrollTo(0, 900); document.body.scrollTop",
+        "900",
+    );
+    app.editor().replace(0..6, "Edited").unwrap();
+    wait_for_viewer(app, "document.querySelector('p').textContent", "Edited");
+    wait_for_viewer(app, "document.body.scrollTop", "900");
+    app.editor().send(SCI_UNDO, 0, 0);
+    app.editor().send(SCI_UNDO, 0, 0);
+    app.command(THEME_DARK).unwrap();
+    wait_for_viewer(
+        app,
+        "matchMedia('(prefers-color-scheme: dark)').matches",
+        "1",
+    );
+    app.command(THEME_SYSTEM).unwrap();
+    app.editor().send(SCI_UNDO, 0, 0);
+    pump(app);
+    app.new_document().unwrap();
+    text(app, "second *document*");
+    app.command(MARKDOWN_VIEW).unwrap();
+    wait_for_viewer(app, "document.querySelector('em')?.textContent", "document");
+
+    app.markdown_view
+        .as_ref()
+        .unwrap()
+        .window
+        .perform(crate::cocoa::ViewerAction::Close);
+    wait_for(app, |app| app.markdown_view.is_none());
+}
+
 fn exercise_symbols_results_and_counts(app: &mut App) {
     text(app, "A\u{e9}\u{1f680}\r\ne\u{301}\t\0\u{4e2d}");
     assert!(app.status.text().contains("|   10 characters   |"));
@@ -1800,6 +1900,7 @@ pub fn macos_workflows_preserve_editing_features_and_recovery() {
     assert_ne!(app.editor().send(SCI_CALLTIPACTIVE, 0, 0), 0);
     app.editor().send(SCI_CALLTIPCANCEL, 0, 0);
 
+    exercise_markdown_viewer(&mut app, &directory);
     let markdown = languages::detect(Path::new("test.md"), &app.languages);
     app.command(LANGUAGE_BASE + markdown).unwrap();
     text(

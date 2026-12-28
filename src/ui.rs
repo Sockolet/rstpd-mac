@@ -66,6 +66,7 @@ const WRAP: usize = 1052;
 const ZOOM_RESET: usize = 1053;
 const EDITOR_FONT: usize = 1054;
 const MONITOR_FILES: usize = 1055;
+const MARKDOWN_VIEW: usize = 1056;
 const THEME_SYSTEM: usize = 1060;
 const THEME_LIGHT: usize = 1061;
 const THEME_DARK: usize = 1062;
@@ -143,48 +144,63 @@ const TOOLS: &[toolbar::Button] = &[
         name: "New",
         tooltip: "New document (Cmd+N)",
         icon: "doc.badge.plus",
+        group: 0,
     },
     toolbar::Button {
         command: OPEN,
         name: "Open",
         tooltip: "Open file (Cmd+O)",
         icon: "folder",
+        group: 0,
     },
     toolbar::Button {
         command: SAVE,
         name: "Save",
         tooltip: "Save document (Cmd+S)",
         icon: "square.and.arrow.down",
+        group: 0,
     },
     toolbar::Button {
         command: FIND,
         name: "Find",
         tooltip: "Find and replace (Cmd+F)",
         icon: "magnifyingglass",
+        group: 1,
     },
     toolbar::Button {
         command: SPLIT,
         name: "Split",
         tooltip: "Toggle split view (Opt+Cmd+Right)",
         icon: "rectangle.split.2x1",
+        group: 2,
     },
     toolbar::Button {
         command: COMPARE,
         name: "Compare",
         tooltip: "Compare active tab with next tab",
         icon: "arrow.left.arrow.right",
+        group: 2,
     },
     toolbar::Button {
         command: JSON_TREE,
         name: "JSON tree",
         tooltip: "Toggle JSON tree (Opt+Cmd+T)",
         icon: "list.bullet.indent",
+        group: 3,
     },
     toolbar::Button {
         command: MAP,
         name: "Document map",
         tooltip: "Toggle document map",
         icon: "doc.plaintext",
+        group: 3,
+    },
+    toolbar::Button {
+        command: MARKDOWN_VIEW,
+        name: "MD viewer",
+        tooltip: "Open Markdown viewer",
+        icon: "doc.richtext",
+        group: 4,
     },
 ];
 
@@ -491,8 +507,24 @@ struct HighlightResult {
     result: Result<Highlight>,
 }
 
+struct MarkdownResult {
+    document: u64,
+    revision: u64,
+    result: Result<String>,
+}
+struct MarkdownView {
+    window: cocoa::MarkdownViewer,
+    document: u64,
+    path: Option<PathBuf>,
+    title: String,
+    /// The revision on screen, or that failed to render.
+    shown: Option<u64>,
+    rx: Option<mpsc::Receiver<MarkdownResult>>,
+}
+
 struct App {
     window: cocoa::Window,
+    markdown_view: Option<MarkdownView>,
     menu: cocoa::MenuBar,
     #[allow(dead_code)]
     toolbar: Option<cocoa::Toolbar>,
@@ -670,6 +702,7 @@ impl App {
         }
         let mut app = Self {
             window,
+            markdown_view: None,
             menu,
             toolbar,
             tabs,
@@ -1126,6 +1159,7 @@ impl App {
                 false,
             );
             menu_item(&mut items, menu, MAP, "Document map");
+            menu_item(&mut items, menu, MARKDOWN_VIEW, "Open MD viewer");
             menu_item(&mut items, menu, WRAP, "Word wrap");
             add_menu_item(
                 &mut items,
@@ -1339,17 +1373,24 @@ impl App {
         self.update_symbol_checks();
     }
 
+    fn appearance(&self) -> Appearance {
+        match self.theme.as_str() {
+            "dark" => Appearance::Dark,
+            "light" => Appearance::Light,
+            _ => Appearance::System,
+        }
+    }
+
     fn apply_theme(&mut self) {
         let dark = match self.theme.as_str() {
             "dark" => true,
             "light" => false,
             _ => cocoa::is_dark_system_appearance(),
         };
-        self.window.set_appearance(match self.theme.as_str() {
-            "dark" => Appearance::Dark,
-            "light" => Appearance::Light,
-            _ => Appearance::System,
-        });
+        self.window.set_appearance(self.appearance());
+        if let Some(view) = &self.markdown_view {
+            view.window.set_appearance(self.appearance());
+        }
         self.palette = Palette::new(dark);
         let native = self.window.resolve_palette(dark);
         self.palette.background = native.background;
@@ -3357,6 +3398,159 @@ impl App {
         Ok(())
     }
 
+    /// Shows the active document in the viewer window, creating or retargeting it.
+    fn open_markdown_view(&mut self) -> Result<()> {
+        let document = self.documents[self.index()].snapshot.id;
+        if self
+            .markdown_view
+            .as_ref()
+            .is_none_or(|view| view.window.is_closed())
+        {
+            let window = cocoa::MarkdownViewer::new(|path| {
+                queue(match LaunchRequest::new(vec![path], vec![], vec![]) {
+                    Ok(request) => Event::Launch(request),
+                    Err(error) => Event::Error(error),
+                })
+            })?;
+            window.set_appearance(self.appearance());
+            window.load(None);
+            self.markdown_view = Some(MarkdownView {
+                window,
+                document,
+                path: None,
+                title: String::new(),
+                shown: None,
+                rx: None,
+            });
+        }
+        if let Some(view) = &mut self.markdown_view
+            && view.document != document
+        {
+            view.document = document;
+            view.path = None;
+            view.window.load(None);
+            view.shown = None;
+            view.rx = None;
+        }
+        self.poll_markdown_view()?;
+        if let Some(view) = &self.markdown_view {
+            view.window.present();
+        }
+        Ok(())
+    }
+
+    /// Keeps the viewer in step with its document. Closing the document's tab leaves the
+    /// last rendering on screen.
+    fn poll_markdown_view(&mut self) -> Result<()> {
+        let Some(view) = &mut self.markdown_view else {
+            return Ok(());
+        };
+        if view.window.is_closed() {
+            self.markdown_view = None;
+            return Ok(());
+        }
+        let mut failure = None;
+        if let Some(rx) = &view.rx {
+            match rx.try_recv() {
+                Ok(rendered) => {
+                    view.rx = None;
+                    if rendered.document == view.document {
+                        view.shown = Some(rendered.revision);
+                        match rendered.result {
+                            Ok(html) => view.window.set_body(&html),
+                            Err(error) => failure = Some(error),
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    view.rx = None;
+                    // Do not retry a document that crashed the worker until it changes.
+                    view.shown = document_position(&self.documents, view.document)
+                        .map(|index| self.documents[index].revision);
+                    return Err("Markdown viewer worker stopped unexpectedly.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(index) = document_position(&self.documents, view.document) {
+            let doc = &self.documents[index];
+            if view.title != doc.snapshot.title {
+                view.title = doc.snapshot.title.clone();
+                view.window
+                    .set_title(&format!("{} - Markdown viewer", view.title));
+            }
+            if view.path != doc.snapshot.path {
+                view.path = doc.snapshot.path.clone();
+                view.window.load(view.path.as_deref());
+                view.shown = None;
+                view.rx = None;
+            }
+            if view.rx.is_none()
+                && view.shown != Some(doc.revision)
+                && (view.shown.is_none() || doc.last_edit.elapsed() >= Duration::from_millis(200))
+            {
+                let (document, revision) = (view.document, doc.revision);
+                self.scratch.attach(&doc.handle);
+                if self.scratch.length() > core::MAX_TOOL_BYTES {
+                    view.shown = Some(revision);
+                    failure = Some("This tool is limited to 16 MiB documents.".into());
+                } else {
+                    let text = self.scratch.text()?;
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(MarkdownResult {
+                            document,
+                            revision,
+                            result: crate::markdown::render(&text),
+                        });
+                    });
+                    view.rx = Some(rx);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            self.note(format!("Markdown viewer paused: {error}"));
+        }
+        Ok(())
+    }
+
+    /// Menu commands arrive here even while the viewer is the key window. Returns true if
+    /// the viewer consumed the command, so that it cannot act on the editor behind it.
+    fn markdown_view_command(&mut self, command: usize) -> bool {
+        let Some(view) = self.markdown_view.as_ref().filter(|v| v.window.is_key()) else {
+            return false;
+        };
+        let action = match command {
+            COPY => cocoa::ViewerAction::Copy,
+            SELECT_ALL => cocoa::ViewerAction::SelectAll,
+            ZOOM_RESET => cocoa::ViewerAction::ZoomReset,
+            CLOSE => cocoa::ViewerAction::Close,
+            UNDO
+            | REDO
+            | CUT
+            | PASTE
+            | COMPLETE
+            | PARAMETER_HINT
+            | JSON_FORMAT
+            | JSON_COMPACT
+            | UPPER..=SELECT_MATCHES
+            | TITLE_CASE..=REMOVE_EMPTY_ONLY
+            | JOIN_LINES => {
+                self.note(
+                    "The Markdown viewer is read-only. Focus the editor to modify the document.",
+                );
+                return true;
+            }
+            NEW | OPEN | FIND | FIND_FILES => {
+                self.window.present();
+                return false;
+            }
+            _ => return false,
+        };
+        view.window.perform(action);
+        true
+    }
+
     fn line_operation(&mut self, operation: LineOp) -> Result<()> {
         let editor = self.editor();
         let selection = editor.selection();
@@ -3388,6 +3582,9 @@ impl App {
     }
 
     fn command(&mut self, command: usize) -> Result<()> {
+        if self.markdown_view_command(command) {
+            return Ok(());
+        }
         let result_focus = self.results.has_focus();
         if result_focus
             && matches!(
@@ -3615,6 +3812,7 @@ impl App {
                 self.configure_map();
                 self.layout();
             }
+            MARKDOWN_VIEW => self.open_markdown_view()?,
             WRAP => {
                 self.wrap = !self.wrap;
                 for editor in &self.editors {
@@ -3886,6 +4084,7 @@ impl App {
             }
         }
         self.launch_highlight()?;
+        self.poll_markdown_view()?;
         if self.revision != self.recovered_revision
             && !self.recovery_busy
             && self.last_autosave.elapsed() >= Duration::from_secs(3)
@@ -3929,6 +4128,7 @@ impl App {
             job.cancelled.store(true, Ordering::Relaxed);
         }
         self.exiting = true;
+        self.markdown_view = None;
         self.window.hide();
         self.window.destroy();
         Ok(())

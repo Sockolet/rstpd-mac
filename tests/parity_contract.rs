@@ -13,9 +13,13 @@ struct Workspace(PathBuf);
 
 impl Workspace {
     fn new() -> Self {
+        // macOS clocks tick in microseconds, so parallel tests can read the same
+        // timestamp; the counter keeps their directories distinct.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let directory = std::env::temp_dir().join(format!(
-            "rstpd-parity-{}-{}",
+            "rstpd-parity-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

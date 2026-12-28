@@ -70,6 +70,7 @@ typedef struct RstpdToolbarButtonC {
     const char *name;
     const char *tooltip;
     const char *sf_symbol;
+    uint32_t group;
 } RstpdToolbarButtonC;
 
 typedef struct RstpdJsonRow {
@@ -261,6 +262,24 @@ void rstpd_workspace_set_results_position(void *workspace, int32_t position);
 int32_t rstpd_workspace_height(void *workspace);
 void rstpd_workspace_destroy(void *workspace);
 
+/* Markdown viewer window. `path` is the document's absolute path, or NULL if unsaved. */
+enum {
+    RSTPD_VIEWER_COPY = 0,
+    RSTPD_VIEWER_SELECT_ALL = 1,
+    RSTPD_VIEWER_ZOOM_RESET = 2,
+    RSTPD_VIEWER_CLOSE = 3,
+};
+void *rstpd_markdown_viewer_new(const char *shell, RstpdStrFn on_open, void *user_data);
+void rstpd_markdown_viewer_load(void *viewer, const char *path);
+void rstpd_markdown_viewer_set_body(void *viewer, const char *html, size_t length);
+void rstpd_markdown_viewer_set_title(void *viewer, const char *title);
+/* Borrowed: valid until the viewer is destroyed. */
+void *rstpd_markdown_viewer_window(void *viewer);
+bool rstpd_markdown_viewer_is_closed(void *viewer);
+bool rstpd_markdown_viewer_is_key(void *viewer);
+void rstpd_markdown_viewer_perform(void *viewer, uint32_t action);
+void rstpd_markdown_viewer_destroy(void *viewer);
+
 /* Native dialogs and clipboard. */
 int32_t rstpd_alert(void *parent, const char *text, int32_t kind, const char *const *buttons,
                     size_t count);
@@ -273,6 +292,9 @@ char *rstpd_clipboard_get_text(void);
 bool rstpd_clipboard_set_text(const char *text);
 void rstpd_string_free(char *string);
 
+void rstpd_test_markdown_viewer_page_down(void *viewer);
+/* Runs a script in the viewer and returns its result; free with rstpd_string_free. */
+char *rstpd_test_markdown_viewer_eval(void *viewer, const char *script);
 void rstpd_test_push_alert_response(int32_t response);
 void rstpd_test_clear_alert_responses(void);
 void rstpd_test_set_font_dialog_response(bool accepted, const RstpdFontC *response);

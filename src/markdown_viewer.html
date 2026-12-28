@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- Nothing but local images served by the app can load; document scripts are also
+     disabled on the web view itself. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src rstpd-md: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<style>
+:root {
+  color-scheme: light dark;
+  --text: #1f2328; --muted: #59636e; --page: #ffffff; --panel: #f6f8fa;
+  --border: #d1d9e0; --link: #0969da; --code: rgba(129, 139, 152, .14); --thumb: #b4bbc3;
+  --note: #0969da; --tip: #1a7f37; --important: #8250df; --warning: #9a6700; --caution: #d1242f;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e6e8eb; --muted: #9aa4af; --page: #1e1e1e; --panel: #2a2b2d;
+    --border: #44474b; --link: #58a6ff; --code: rgba(140, 150, 165, .22); --thumb: #63686e;
+    --note: #58a6ff; --tip: #3fb950; --important: #ab7df8; --warning: #d29922; --caution: #f85149;
+  }
+}
+/* WebKit paints the window's own scroll bar in the system theme, ignoring the app's, so
+   the body scrolls instead and the page colors the bar. */
+html { height: 100%; overflow: hidden; background: var(--page); }
+body { height: 100%; overflow: auto; }
+::-webkit-scrollbar { width: 15px; height: 15px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--thumb) content-box; border: 4px solid transparent; border-radius: 8px; }
+body { margin: 0; color: var(--text); font: 16px/1.6 -apple-system, system-ui, sans-serif; }
+#rstpd-document { outline: none; max-width: 860px; margin: 0 auto; padding: 32px 40px 64px; overflow-wrap: break-word; }
+#rstpd-document:empty::before { content: "This document is empty."; color: var(--muted); }
+#rstpd-document > :first-child { margin-top: 0; }
+h1, h2, h3, h4, h5, h6 { margin: 1.5em 0 .65em; line-height: 1.25; font-weight: 600; }
+h1 { font-size: 2em; } h2 { font-size: 1.5em; } h3 { font-size: 1.25em; }
+h4 { font-size: 1em; } h5 { font-size: .875em; } h6 { font-size: .85em; color: var(--muted); }
+h1, h2 { padding-bottom: .3em; border-bottom: 1px solid var(--border); }
+p, ul, ol, dl, table, pre, blockquote, details { margin: 0 0 1em; }
+ul, ol { padding-left: 2em; }
+li + li { margin-top: .25em; }
+li > p { margin: .6em 0; }
+li > ul, li > ol { margin: .25em 0 0; }
+li:has(> input[type=checkbox]:first-child), li:has(> p:first-child > input[type=checkbox]:first-child) { list-style: none; }
+li > input[type=checkbox]:first-child, li > p:first-child > input[type=checkbox]:first-child { margin: 0 .4em .2em -1.4em; vertical-align: middle; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, pre, kbd, samp { font-family: ui-monospace, Menlo, monospace; font-size: 85%; }
+code { padding: .2em .4em; border-radius: 6px; background: var(--code); }
+pre { padding: 14px 16px; overflow-x: auto; border-radius: 8px; background: var(--panel); line-height: 1.45; }
+pre code { padding: 0; background: none; font-size: 100%; }
+kbd { padding: .15em .45em; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 6px; background: var(--panel); }
+blockquote { margin-left: 0; margin-right: 0; padding: 0 1em; color: var(--muted); border-left: 4px solid var(--border); }
+blockquote > :last-child { margin-bottom: 0; }
+blockquote[class^=markdown-alert-] { padding: .5em 1em; color: inherit; border-color: var(--accent); }
+blockquote[class^=markdown-alert-]::before { display: block; margin-bottom: .35em; font-weight: 600; color: var(--accent); }
+.markdown-alert-note { --accent: var(--note); } .markdown-alert-note::before { content: "Note"; }
+.markdown-alert-tip { --accent: var(--tip); } .markdown-alert-tip::before { content: "Tip"; }
+.markdown-alert-important { --accent: var(--important); } .markdown-alert-important::before { content: "Important"; }
+.markdown-alert-warning { --accent: var(--warning); } .markdown-alert-warning::before { content: "Warning"; }
+.markdown-alert-caution { --accent: var(--caution); } .markdown-alert-caution::before { content: "Caution"; }
+table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+th, td { padding: 6px 13px; border: 1px solid var(--border); }
+th { font-weight: 600; background: var(--panel); }
+tbody tr:nth-child(even) { background: var(--panel); }
+hr { height: 1px; margin: 24px 0; border: 0; background: var(--border); }
+img { max-width: 100%; }
+.rstpd-blocked-image { padding: .1em .5em; border: 1px dashed var(--border); border-radius: 6px; color: var(--muted); font-size: 85%; }
+summary { cursor: pointer; }
+.footnote-definition { margin-bottom: .6em; font-size: 87.5%; color: var(--muted); }
+.footnote-definition p { display: inline; }
+.footnote-definition-label { margin-right: .4em; }
+@media print { html, body { height: auto; overflow: visible; } #rstpd-document { max-width: none; padding: 0; } }
+</style>
+</head>
+<body><main id="rstpd-document" tabindex="-1"></main></body>
+</html>

@@ -286,6 +286,7 @@ fn main() {
         "src/cocoa_bridge.h",
         "src/cocoa_bridge.mm",
         "src/cocoa_compat.h",
+        "src/markdown_viewer.mm",
         "vendor/scintilla/cocoa",
     ] {
         println!("cargo:rerun-if-changed={path}");
@@ -356,7 +357,8 @@ fn main() {
         .include("vendor/scintilla/src")
         .include("vendor/scintilla/cocoa")
         .file("src/native_bridge.mm")
-        .file("src/cocoa_bridge.mm");
+        .file("src/cocoa_bridge.mm")
+        .file("src/markdown_viewer.mm");
     bridge.compile("rstpd_cocoa_bridge");
 
     let mut lex = cc::Build::new();
@@ -381,6 +383,7 @@ fn main() {
         "CoreText",
         "CoreGraphics",
         "UniformTypeIdentifiers",
+        "WebKit",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

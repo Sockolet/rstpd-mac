@@ -164,7 +164,7 @@ fn udl_highlight_never_panics() {
 }
 
 #[test]
-fn markdown_highlight_never_panics() {
+fn markdown_highlight_and_render_never_panic() {
     let pieces = [
         "#",
         "##",
@@ -193,9 +193,13 @@ fn markdown_highlight_never_panics() {
         "\\",
         "[^1]",
         "- [ ] ",
+        "https://a.b/(c).",
+        "> [!NOTE]\n",
     ];
     let mut rng = Rng(0x0123_4567_89AB_CDEF);
     for _ in 0..100_000 {
-        let _ = markdown::highlight(&rng.build(&pieces, 14));
+        let text = rng.build(&pieces, 14);
+        let _ = markdown::highlight(&text);
+        let _ = markdown::render(&text);
     }
 }

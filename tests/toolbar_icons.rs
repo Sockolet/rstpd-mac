@@ -15,18 +15,21 @@ fn toolbar_uses_native_sf_symbols_and_accessible_labels() {
             name: "New",
             tooltip: "New document (Cmd+N)",
             icon: "doc.badge.plus",
+            group: 0,
         },
         Button {
             command: 2,
             name: "Open",
             tooltip: "Open file (Cmd+O)",
             icon: "folder",
+            group: 0,
         },
         Button {
             command: 3,
             name: "Save",
             tooltip: "Save document (Cmd+S)",
             icon: "square.and.arrow.down",
+            group: 1,
         },
     ];
     let called = Rc::new(Cell::new(0));

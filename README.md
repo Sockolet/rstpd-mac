@@ -69,6 +69,7 @@ semantics differ.
 | Show symbols | Independent whitespace, EOL, non-printing/control markers, Show All, indent guides and wrap symbols, saved per workspace |
 | Highlighting | All 94 source-language inventory entries mapped, plus the full pinned Lexilla catalog; filename detection, mode selection, and data-only UDL 2.0/2.1 import |
 | Markdown | CommonMark/GFM parsing with visible headings, emphasis, links, lists, quotes, tasks, tables, inline/fenced/indented code and strikethrough |
+| Markdown viewer | Separate window with the rendered, styled document; follows edits, the theme and local images, with no network access |
 | Completion | Keywords, local declarations, member/context suggestions, common built-in APIs, parameter hints and importable completion signatures |
 | Multiple edits | Option+drag rectangular selection, Cmd+click multiple carets, multi-selection typing and paste |
 | Split screen | Two editable views of the same document or two different documents |
@@ -85,10 +86,10 @@ semantics differ.
 
 Each split pane owns its tab bar and independent document selection.
 The icon toolbar keeps the same New, Open, Save, Find, Split, Compare, JSON tree
-and Document map actions. Hover for a descriptive tooltip and shortcut.
+and Document map actions, plus **MD viewer** at the right-hand end. Hover for a descriptive tooltip and shortcut.
 Button names remain available to accessibility tools, and keyboard shortcuts
 and editing commands are retained. Toolbar icons use Apple SF Symbols
-and adapt to light/dark appearance; no icon font or browser runtime is required.
+and adapt to light/dark appearance; no icon font or bundled browser runtime is required.
 Drag the divider to resize. **Compare** compares the two selected split
 documents, or the active tab with the next tab when not split (wrapping at the end).
 Editing either document automatically schedules a comparison refresh.
@@ -209,8 +210,17 @@ Headings and strong text use bold, emphasis uses italics, links are underlined,
 code has a contrasting foreground/background, and strikethrough is drawn over
 the source text. Backtick and tilde fences are recognized, including unfinished
 fences during editing. Styling refreshes in the background and works in split
-views and the document map. This is source highlighting, not a Markdown preview;
-embedded language-specific token coloring inside code fences is not provided.
+views and the document map. Embedded language-specific token coloring inside
+code fences is not provided.
+
+**View > Open MD viewer**, or the last toolbar button, renders the active document
+in its own window: GitHub-style tables, tasks, alerts, footnotes, heading anchors
+and bare web addresses. It refreshes after a short typing pause without losing the
+scroll position, and running the command from another tab retargets the window.
+Cmd+C, Cmd+A, Cmd+W, Cmd+0 and Cmd+plus/minus act on the viewer while it is focused.
+Clicked web links open in the default browser and links to local files open as tabs.
+Remote images are replaced by their description. Documents are limited to 16 MiB
+and images to 64 MiB each.
 
 Other lexers use semantic style names, metadata and bundled font attributes.
 Types, functions, properties, tags, strings and comments are no longer flattened
@@ -543,7 +553,8 @@ third-party notices with redistributed builds.
 - `src/cocoa.rs`: safe Rust wrappers over the native Cocoa bridge.
 - `src/completion.rs`: contextual suggestions, declarations, signatures and API data import.
 - `src/udl.rs`: non-executable language definitions and Rust container highlighting.
-- `src/markdown.rs`: Markdown source spans, semantic styles and folding.
+- `src/markdown.rs`: Markdown source spans, semantic styles, folding and HTML rendering.
+- `src/markdown_viewer.mm` / `src/markdown_viewer.html`: viewer window, its load and link policy, and page style.
 - `src/syntax.rs`: shared semantic token roles and font-attribute selection.
 - `src/json_tools.rs`: bounded JSON/JSON5 validation and lossless formatting.
 - `src/core.rs`: portable encoding, bounded search, text transforms, diff and JSON spans.
@@ -557,7 +568,9 @@ third-party notices with redistributed builds.
 There is no runtime lexer DLL loading or plugin path. The build reads only
 language keyword/style data from SciTE; none of SciTE's commands or application
 code are compiled into rstpd. JSON nodes are plain text, not rendered HTML.
-Document contents do not launch programs or fetch resources.
+Document contents do not launch programs or fetch resources. The Markdown viewer
+uses the system WebKit with document scripts disabled and a content security policy
+that admits only local images; a link acts only when clicked.
 
 Native document references have explicit ownership and automatic release,
 including after their views are destroyed. Editor views are UI-thread-bound.

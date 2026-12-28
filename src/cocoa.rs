@@ -141,6 +141,7 @@ struct RstpdToolbarButtonC {
     name: *const c_char,
     tooltip: *const c_char,
     sf_symbol: *const c_char,
+    group: u32,
 }
 
 #[repr(C)]
@@ -189,6 +190,21 @@ unsafe extern "C" {
         callback: Option<extern "C" fn(*mut c_void, *const c_char)>,
         user_data: *mut c_void,
     );
+    fn rstpd_markdown_viewer_new(
+        shell: *const c_char,
+        on_open: Option<extern "C" fn(*mut c_void, *const c_char)>,
+        user_data: *mut c_void,
+    ) -> *mut c_void;
+    fn rstpd_markdown_viewer_load(viewer: *mut c_void, path: *const c_char);
+    fn rstpd_markdown_viewer_set_body(viewer: *mut c_void, html: *const c_char, length: usize);
+    fn rstpd_markdown_viewer_set_title(viewer: *mut c_void, title: *const c_char);
+    fn rstpd_markdown_viewer_window(viewer: *mut c_void) -> *mut c_void;
+    fn rstpd_markdown_viewer_is_closed(viewer: *mut c_void) -> bool;
+    fn rstpd_markdown_viewer_is_key(viewer: *mut c_void) -> bool;
+    fn rstpd_markdown_viewer_perform(viewer: *mut c_void, action: u32);
+    fn rstpd_markdown_viewer_destroy(viewer: *mut c_void);
+    fn rstpd_test_markdown_viewer_page_down(viewer: *mut c_void);
+    fn rstpd_test_markdown_viewer_eval(viewer: *mut c_void, script: *const c_char) -> *mut c_char;
     fn rstpd_window_resize(window: *mut c_void, width: i32, height: i32);
     fn rstpd_window_width(window: *mut c_void) -> i32;
     fn rstpd_window_height(window: *mut c_void) -> i32;
@@ -868,6 +884,108 @@ impl Drop for Window {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewerAction {
+    Copy = 0,
+    SelectAll = 1,
+    ZoomReset = 2,
+    Close = 3,
+}
+
+struct PathCallback {
+    handler: Box<dyn FnMut(PathBuf)>,
+}
+
+extern "C" fn path_dispatch(data: *mut c_void, path: *const c_char) {
+    use std::os::unix::ffi::OsStrExt;
+    if path.is_null() {
+        return;
+    }
+    if let Some(callback) = unsafe { (data as *mut PathCallback).as_mut() } {
+        let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+        (callback.handler)(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+    }
+}
+
+/// The separate window that shows a rendered Markdown document.
+pub struct MarkdownViewer {
+    raw: NonNull<c_void>,
+    callback: Box<PathCallback>,
+}
+
+impl MarkdownViewer {
+    /// `on_open` receives the path of a local file whose link was clicked.
+    pub fn new<F: FnMut(PathBuf) + 'static>(on_open: F) -> Result<Self> {
+        let mut callback = Box::new(PathCallback {
+            handler: Box::new(on_open),
+        });
+        let pointer = (&mut *callback) as *mut PathCallback as *mut c_void;
+        let shell = static_text(include_str!("markdown_viewer.html"));
+        let raw =
+            unsafe { rstpd_markdown_viewer_new(shell.as_ptr(), Some(path_dispatch), pointer) };
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or("Could not create the Markdown viewer window.")?,
+            callback,
+        })
+    }
+    /// Starts an empty page whose relative links and images resolve next to `path`.
+    pub fn load(&self, path: Option<&std::path::Path>) {
+        let path = path.map(|path| c_text(&path.to_string_lossy()));
+        let pointer = path.as_ref().map_or(std::ptr::null(), |path| path.as_ptr());
+        unsafe { rstpd_markdown_viewer_load(self.raw.as_ptr(), pointer) };
+    }
+    /// Replaces the page content, keeping the scroll position.
+    pub fn set_body(&self, html: &str) {
+        unsafe {
+            rstpd_markdown_viewer_set_body(self.raw.as_ptr(), html.as_ptr().cast(), html.len())
+        };
+    }
+    pub fn set_title(&self, title: &str) {
+        let title = c_text(title);
+        unsafe { rstpd_markdown_viewer_set_title(self.raw.as_ptr(), title.as_ptr()) };
+    }
+    pub fn set_appearance(&self, appearance: Appearance) {
+        unsafe {
+            rstpd_window_set_appearance(
+                rstpd_markdown_viewer_window(self.raw.as_ptr()),
+                appearance.code(),
+            )
+        };
+    }
+    pub fn present(&self) {
+        unsafe { rstpd_window_present(rstpd_markdown_viewer_window(self.raw.as_ptr())) };
+    }
+    /// Whether the user closed the window; hiding or minimizing it does not count.
+    pub fn is_closed(&self) -> bool {
+        unsafe { rstpd_markdown_viewer_is_closed(self.raw.as_ptr()) }
+    }
+    pub fn is_key(&self) -> bool {
+        unsafe { rstpd_markdown_viewer_is_key(self.raw.as_ptr()) }
+    }
+    pub fn perform(&self, action: ViewerAction) {
+        unsafe { rstpd_markdown_viewer_perform(self.raw.as_ptr(), action as u32) };
+    }
+    pub fn test_page_down(&self) {
+        unsafe { rstpd_test_markdown_viewer_page_down(self.raw.as_ptr()) };
+    }
+    pub fn test_eval(&self, script: &str) -> String {
+        let script = c_text(script);
+        unsafe {
+            let raw = rstpd_test_markdown_viewer_eval(self.raw.as_ptr(), script.as_ptr());
+            let text = c_to_string(raw);
+            rstpd_string_free(raw);
+            text
+        }
+    }
+}
+
+impl Drop for MarkdownViewer {
+    fn drop(&mut self) {
+        unsafe { rstpd_markdown_viewer_destroy(self.raw.as_ptr()) };
+        let _ = &self.callback;
+    }
+}
+
 /// # Safety
 /// `view` must be a live AppKit view pointer on the main thread.
 pub unsafe fn is_first_responder(view: *mut c_void) -> bool {
@@ -1018,6 +1136,7 @@ impl Toolbar {
                 name: names[index].as_ptr(),
                 tooltip: tooltips[index].as_ptr(),
                 sf_symbol: symbols[index].as_ptr(),
+                group: button.group,
             })
             .collect();
         let mut callback = Box::new(CommandCallback {
