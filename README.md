@@ -29,7 +29,7 @@ code is included.
 Download the Universal (`arm64` + `x86_64`) `.zip` and its SHA-256 checksum from
 [Releases](https://github.com/Sockolet/rstpd-mac/releases/latest), or build from
 source using the instructions below. Verify the archive with
-`shasum -a 256 -c rstpd-1.4.1-macos-universal.zip.sha256`, extract it, and open
+`shasum -a 256 -c rstpd-1.5.0-macos-universal.zip.sha256`, extract it, and open
 `rstpd.app`. The app is unsigned (ad-hoc signed for Apple Silicon). If macOS
 quarantines it, right-click the app and choose **Open**, or run
 `xattr -dr com.apple.quarantine rstpd.app` once.
